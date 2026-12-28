@@ -8,9 +8,10 @@ from datetime import datetime, timedelta
 from math import ceil
 from uuid import UUID
 
-from sqlalchemy import false, select, text, update
+from sqlalchemy import false, func, literal, select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.models import UtcDateTime
 from app.push.models import Attempt, Device, Outbox
 
 TEST_TTL = timedelta(minutes=5)
@@ -166,6 +167,9 @@ async def suppress_pending(
     )
     ids = list(pending)
     if ids:
+        # A worker can start after the caller samples now but win the writer.
+        # Compare each start against the same UTC text format used on disk.
+        ended_at = func.max(Attempt.started_at, literal(now, type_=UtcDateTime))
         await session.execute(
             update(Attempt)
             .where(
@@ -173,5 +177,5 @@ async def suppress_pending(
                 Attempt.outbox_id.in_(ids),
                 Attempt.ended_at.is_(None),
             )
-            .values(outcome="suppressed", ended_at=now)
+            .values(outcome="suppressed", ended_at=ended_at)
         )

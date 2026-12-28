@@ -6,7 +6,15 @@ import pytest
 from sqlalchemy import func, select
 
 from app.models import new_id
-from app.push.devices import DeviceKeys, register, revoke
+from app.push.devices import (
+    DeviceKeys,
+    expire,
+    invalidate_vapid,
+    register,
+    replace,
+    revoke,
+    set_enabled,
+)
 from app.push.models import Attempt, Device, Outbox
 from app.push.outbox import (
     REPORT_TTL,
@@ -160,37 +168,78 @@ async def test_atomic_limits_under_racing_writers(database, devices, race):
         )
 
 
-async def test_revoke_fences_claims_but_keeps_inflight_marker(database, devices):
-    first, *_ = devices
+@pytest.mark.parametrize(
+    "change,status",
+    [
+        ("revoke", "revoked"),
+        ("disable", "disabled"),
+        ("replace", "active"),
+        ("expire", "expired"),
+        ("vapid", "reregister"),
+    ],
+)
+async def test_device_change_fences_claims_but_keeps_inflight_marker(
+    database, monkeypatch, change, status
+):
+    await setup_owners(database)
+    secret = os.urandom(32)
+    keys = DeviceKeys(secret, 1, 1)
+    reg = registration(monkeypatch)
+    replacement = registration(monkeypatch, "replacement")
     async with database.session_factory.begin() as session:
-        for sending in (False, True):
+        device = await register(session, "a", reg, keys, NOW)
+
+    # The caller samples time before acquiring the writer. A worker commits
+    # claims on both sides of that timestamp before the device change runs.
+    requested = NOW + timedelta(seconds=2)
+    async with database.session_factory.begin() as session:
+        for seconds, sending in ((1, False), (3, False), (4, True)):
+            started = NOW + timedelta(seconds=seconds)
             row_id = await enqueue(
-                session, "a", "report/" + new_id(), first.id, 1, NOW, NOW + REPORT_TTL
+                session, "a", "report/" + new_id(), device.id, 1, NOW, NOW + REPORT_TTL
             )
             row = await session.get(Outbox, ("a", row_id))
             row.state, row.attempts, row.claim_token = "running", 1, new_id()
-            row.lease_until = NOW + timedelta(seconds=120)
-            row.sending_at = NOW if sending else None
+            row.lease_until = started + timedelta(seconds=120)
+            if sending:
+                row.sending_at = started
+                submitted = row_id
             session.add(
                 Attempt(
                     owner_id="a",
                     outbox_id=row_id,
                     number=1,
-                    started_at=NOW,
+                    started_at=started,
                     claim_token=row.claim_token,
                 )
             )
-        await revoke(session, "a", first.id, 1, NOW + timedelta(seconds=1))
+
+    async with database.session_factory.begin() as session:
+        if change == "revoke":
+            await revoke(session, "a", device.id, 1, requested)
+        elif change == "disable":
+            await set_enabled(session, "a", device.id, 1, False, keys, requested)
+        elif change == "replace":
+            await replace(session, "a", device.id, 1, replacement, keys, requested)
+        elif change == "expire":
+            assert await expire(session, "a", device.id, 1, keys, requested)
+        else:
+            new_keys = DeviceKeys(secret, 1, 2)
+            assert await invalidate_vapid(session, new_keys, requested) == 1
+
     async with database.session() as session:
+        current = await session.get(Device, ("a", device.id))
+        assert (current.status, current.registration_version) == (status, 2)
         results = (await session.execute(select(Outbox, Attempt).join(Attempt))).all()
-        assert len(results) == 2
+        assert len(results) == 3
         for row, attempt in results:
-            if row.sending_at:
+            if row.id == submitted:
                 assert row.state == "running" and row.claim_token == attempt.claim_token
-                assert attempt.ended_at is None
+                assert row.sending_at == attempt.started_at
+                assert row.lease_until == attempt.started_at + timedelta(seconds=120)
+                assert attempt.ended_at is attempt.outcome is None
             else:
-                assert (
-                    row.state == "suppressed"
-                    and row.claim_token is row.lease_until is None
-                )
-                assert attempt.outcome == "suppressed" and attempt.ended_at > NOW
+                assert row.state == "suppressed"
+                assert row.claim_token is row.lease_until is row.sending_at is None
+                assert attempt.outcome == "suppressed"
+                assert attempt.ended_at == max(requested, attempt.started_at)
