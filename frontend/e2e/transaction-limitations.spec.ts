@@ -112,7 +112,7 @@ test('owner signs in, views transactions, creates and views an alert, then signs
   await transaction.getByRole('link', { name: 'Set alert for Paze · Urban Market' }).focus()
   await page.keyboard.press('Enter')
 
-  await expect(page.getByRole('heading', { name: 'Set transaction-count alerts' })).toBeVisible()
+  await expect(page.getByRole('heading', { name: 'Set transaction alerts', exact: true })).toBeVisible()
   await expect(page.getByLabel(/keyword or phrase/i)).toHaveValue('Paze · Urban Market')
   await expect(page.getByRole('radio', { name: /selected cards/i })).toBeChecked()
   await expect(page.getByRole('checkbox', { name: /capital one.*ending in 4812/i })).toBeChecked()
