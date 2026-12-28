@@ -102,6 +102,11 @@ _ASCTIME_HTTP_DATE = re.compile(
     r"(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) "
     r"(?: [1-9]|[0-9]{2}) [0-9]{2}:[0-9]{2}:[0-9]{2} [0-9]{4}"
 )
+_RFC850_HTTP_DATE = re.compile(
+    r"(?:Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday), "
+    r"[0-9]{2}-(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)-"
+    r"(?P<year>[0-9]{2}) [0-9]{2}:[0-9]{2}:[0-9]{2} GMT"
+)
 
 
 def _decode(value: str, size: int) -> bytes:
@@ -168,6 +173,23 @@ def _message(payload: Payload, ttl_seconds: int) -> bytes:
     return json.dumps(payload, separators=(",", ":")).encode()
 
 
+def _parse_retry_date(value: str, now: datetime) -> datetime:
+    rfc850 = _RFC850_HTTP_DATE.fullmatch(value)
+    if not rfc850:
+        return parsedate_to_datetime(value)
+
+    # Parse with a leap year, then validate the date in the resolved year.
+    start, end = rfc850.span("year")
+    when = parsedate_to_datetime(value[:start] + "2000" + value[end:])
+    utc_now = now.astimezone(UTC)
+    # Choose the latest matching year no more than 50 years in the future.
+    limit_year = utc_now.year + 50
+    year = limit_year - (limit_year - int(rfc850["year"])) % 100
+    if year == limit_year and when > utc_now.replace(year=2000):
+        year -= 100
+    return when.replace(year=year)
+
+
 def _retry_delay(value: str | None, now: datetime) -> int | None:
     if not value:
         return None
@@ -176,8 +198,11 @@ def _retry_delay(value: str | None, now: datetime) -> int | None:
     if re.fullmatch(r"[0-9]+", value):
         seconds = value.lstrip("0") or "0"
         return min(int(seconds), 86400) if len(seconds) <= 10 else 86400
+    # HTTP-date forms are at most 33 characters. Bound the permissive parser.
+    if len(value) > 64:
+        return None
     try:
-        when = parsedate_to_datetime(value)
+        when = _parse_retry_date(value, now)
         if when.tzinfo is None:
             if not _ASCTIME_HTTP_DATE.fullmatch(value):
                 return None

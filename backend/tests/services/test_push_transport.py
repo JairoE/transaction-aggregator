@@ -379,6 +379,7 @@ def test_classification(status, outcome):
         ("Sun, 01 Feb 2026 00:03:00", None),
         ("-1", None),
         ("invalid", None),
+        ("Sun, 01 Feb 2026 00:03:00 GMT " + "x" * 5000, None),
         ("00000000001", 1),
         ("0" * 5000 + "1", 1),
         ("0" * 5000, 0),
@@ -387,6 +388,49 @@ def test_classification(status, outcome):
 )
 def test_retry_after(value, delay):
     assert classify_response(503, value, NOW) == SendResult("transient", 503, delay)
+
+
+@pytest.mark.parametrize(
+    "now,imf_date,obsolete_date,delay",
+    [
+        (
+            datetime(2070, 12, 27, tzinfo=UTC),
+            "Sat, 27 Dec 2070 00:01:00 GMT",
+            "Saturday, 27-Dec-70 00:01:00 GMT",
+            60,
+        ),
+        (
+            datetime(2099, 12, 31, 23, 59, tzinfo=UTC),
+            "Fri, 01 Jan 2100 00:00:00 GMT",
+            "Friday, 01-Jan-00 00:00:00 GMT",
+            60,
+        ),
+        (
+            NOW,
+            "Sat, 01 Feb 2076 00:00:00 GMT",
+            "Saturday, 01-Feb-76 00:00:00 GMT",
+            86400,
+        ),
+        (
+            NOW,
+            "Sun, 01 Feb 1976 00:00:01 GMT",
+            "Sunday, 01-Feb-76 00:00:01 GMT",
+            0,
+        ),
+        (
+            datetime(2100, 2, 28, tzinfo=UTC),
+            "Mon, 29 Feb 2100 00:00:00 GMT",
+            "Monday, 29-Feb-00 00:00:00 GMT",
+            None,
+        ),
+    ],
+)
+def test_retry_after_rfc850_resolves_year_against_clock(
+    now, imf_date, obsolete_date, delay
+):
+    expected = SendResult("transient", 503, delay)
+    assert classify_response(503, imf_date, now) == expected
+    assert classify_response(503, obsolete_date, now) == expected
 
 
 def test_fake_records_scripted_results_without_network(subscription, wire):

@@ -101,6 +101,7 @@ def test_simulation_never_selects_provider(mode, configured):
         ("push_vapid_subject", "https://%65xample.com"),
         ("push_vapid_subject", "https://example.com:"),
         ("push_vapid_subject", "https://example.com/contact%GG"),
+        ("push_vapid_subject", "HTTPS://EXAMPLE.COM/contact%GG"),
         ("push_vapid_subject", "https://example.com/contact%"),
         ("push_vapid_subject", "https://example.com/contact%2"),
         ("push_vapid_subject", "https://example.com/contact{us}"),
@@ -109,6 +110,7 @@ def test_simulation_never_selects_provider(mode, configured):
         ("push_vapid_subject", "https://example.com/contact#"),
         ("push_vapid_subject", "mailto:owner%GG@example.com"),
         ("push_vapid_subject", "mailto:owner{tag}@example.com"),
+        ("push_vapid_subject", "MAILTO:A%CC%81@EXAMPLE.COM"),
         ("public_base_url", "http://app.example.com"),
         ("public_base_url", "https://localhost"),
         ("public_base_url", "https://app.example.com/subdir"),
@@ -128,10 +130,14 @@ def test_unavailable_push_does_not_disable_banking(configured, key, value):
     "subject",
     [
         "https://Support.Example.com:8443/contact%20us/a:b@c;d",
+        "HTTPS://example.com/contact",
         "https://support.example.com",
         "https://[2001:db8::1]:8443/contact",
         "mailto:owner+alerts@example.com",
         "mailto:owner%25tag@example.com",
+        "MAILTO:owner@example.com",
+        "mailto:owner@EXAMPLE.COM",
+        "MailTo:Owner+Alerts@Example.COM",
     ],
 )
 def test_valid_contact_preserves_the_configured_subject(configured, subject):

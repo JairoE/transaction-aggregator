@@ -74,13 +74,16 @@ def _https_url(url: AnyHttpUrl) -> bool:
 def _valid_subject(value: str) -> bool:
     if not value.isascii() or not value.isprintable() or " " in value:
         return False
-    if value.startswith("mailto:"):
-        address = value.removeprefix("mailto:")
+    scheme, _, address = value.partition(":")
+    scheme = scheme.lower()
+    if scheme == "mailto":
         if address.count("@") != 1 or not _MAILTO_ADDRESS.fullmatch(address):
             return False
         decoded = unquote(address, errors="strict")
-        return validate_email(decoded, check_deliverability=False).normalized == decoded
-    if not value.startswith("https://") or "\\" in value:
+        local, _, domain = decoded.rpartition("@")
+        normalized = validate_email(decoded, check_deliverability=False).normalized
+        return normalized == f"{local}@{domain.lower()}"
+    if scheme != "https" or not address.startswith("//") or "\\" in value:
         return False
 
     # Validate the authority and escaped path as written before URL normalization.
