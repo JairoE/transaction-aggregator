@@ -1,0 +1,14 @@
+# Phone notification reference assessment
+
+The local Table Scout checkout predates browser push. The assessment uses the requested source at GitHub revision `ce488a5`. No live services, private settings or databases are needed.
+
+| Reference behavior | Adaptation |
+| --- | --- |
+| `lifecycle/phone-alerts.js` persists VAPID identity, validates provider URLs and keys, and tracks one subscription per owner. | Use a separate persistent server identity, encrypted subscriptions and independent owner-scoped devices. Reject redirects and arbitrary destinations. Revoke compromised or expired registrations. |
+| `lifecycle/watches.js` enqueues in the same transaction as an event, then dispatches after commit. Queue claims expire and acknowledgement checks a token. | Commit a scheduled snapshot and per-device outbox atomically. Handle retries outside the report transaction with fencing, bounded jitter, expiration, suppression and durable status. Guard replacement registrations against stale failures. |
+| `lifecycle/requests.js` checks origin, exposes the public key, handles register and revoke, and throttles tests. `public/phone.js` subscribes in a tap handler and handles key rotation. | Require existing owner authentication plus CSRF for writes. Preserve explicit consent. Avoid automatic reactivation after revocation. |
+| `public/sw.js` displays notifications and can open validated external links. | Accept only an opaque report identifier. Construct a fixed same-origin authenticated route locally. Use constant lock-screen copy, reuse an app window and avoid caching. |
+| `test/phone-alerts.test.js` exercises injected time and provider, Apple subdomains, expiry, conflict, retry, click behavior and recovery. | Add cross-owner, concurrency, crash, sensitive logging and stale-device tests. Distinguish provider acceptance from observed app opening. |
+| `README.md`, `package.json`, `server.js`, `lifecycle/runtime.js` and `scripts/check-only.js` describe startup, a Node sender, a loopback server and optional tunnel. | Use the existing Python worker. Keep loopback by default. A stable trusted HTTPS origin needs its own setup. A secret link alone offers insufficient access control. |
+
+[Apple's Web Push guide](https://developer.apple.com/documentation/usernotifications/sending-web-push-notifications-in-web-apps-and-browsers) documents Home Screen support on iOS 16.4 and later. Prepare worker readiness before requesting permission from a user gesture. Delivery depends on the browser, network and device settings. [pywebpush](https://pypi.org/project/pywebpush/2.5.0/) is the proposed Python transport behind an injectable interface. Account for its single maintainer, lock the reviewed version and test provider responses offline. Do not activate a tunnel, install a daemon or send a live test during development.
