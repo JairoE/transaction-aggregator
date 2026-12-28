@@ -381,3 +381,41 @@ async def test_durable_run_execution_and_scheduled_replay(database):
     async with database.session() as session:
         assert await session.scalar(select(func.count()).select_from(Report)) == 1
         assert await session.scalar(select(func.count()).select_from(Request)) == 0
+
+
+@pytest.mark.parametrize("scheduled", [False, True])
+@pytest.mark.parametrize("offset", [0, 1])
+async def test_baseline_race_uses_preparation_instant(database, scheduled, offset):
+    await setup_owners(database)
+    async with database.session_factory.begin() as session:
+        old = await record_slot(session, DUE.replace(month=8, day=15))
+        (slot,) = await materialize(session, "a", DUE)
+        slot_date = slot.local_date if scheduled else None
+        identity = Scheduled(slot_date) if scheduled else Manual(new_id())
+        windows = periods(slot) if scheduled else WINDOWS
+        assert await baseline(session, "a", slot_date, NOW) == old
+        frozen = prepare(previous=old.id, windows=windows)
+
+    # A competing writer revises the earlier slot between preparation and persist.
+    async with database.session_factory.begin() as session:
+        revised = await persist(
+            session,
+            "a",
+            prepare(
+                now=NOW + timedelta(microseconds=offset),
+                windows=(
+                    Period(old.period_start, old.period_end),
+                    Period(old.comparison_start, old.comparison_end),
+                ),
+            ),
+            Revision(new_id(), old.id),
+        )
+
+    async with database.session_factory.begin() as session:
+        expected = old if offset else revised
+        assert (await baseline(session, "a", slot_date, NOW)).id == expected.id
+        updated = prepare(previous=revised.id, windows=windows)
+        with pytest.raises(Conflict):
+            await persist(session, "a", updated if offset else frozen, identity)
+        report = await persist(session, "a", frozen if offset else updated, identity)
+        assert report.previous_report_id == expected.id

@@ -71,6 +71,13 @@ class Schedule(_Owned, Base):
     scanned_through: Mapped[datetime] = mapped_column(UtcDateTime)
 
 
+def _unique_object(pairs: list[tuple[str, object]]) -> dict:
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise ValueError("Duplicate report fields")
+    return result
+
+
 class Report(_Owned, Base):
     __tablename__ = "si_reports"
     __table_args__ = (
@@ -182,7 +189,21 @@ class Report(_Owned, Base):
     @property
     def snapshot(self) -> dict:
         """Return a detached copy. Reading history needs no live evidence."""
-        return json.loads(self.snapshot_json)
+        # Apply the same schema on read, including to restored archives. Import
+        # lazily since the store also uses these records for queries.
+        from .store import Prepared
+
+        try:
+            payload = json.loads(self.snapshot_json, object_pairs_hook=_unique_object)
+            Prepared(
+                self.owner_id,
+                payload,
+                (self.generation, self.decision_version),
+                self.generated_at,
+            )
+        except (TypeError, ValueError, RecursionError):
+            raise ValueError("Invalid stored report snapshot") from None
+        return payload
 
 
 class Request(_Owned, Base):

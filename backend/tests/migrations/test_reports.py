@@ -3,6 +3,7 @@
 import json
 import sqlite3
 from contextlib import closing
+from datetime import timedelta
 
 import pytest
 from alembic import command
@@ -19,13 +20,14 @@ from app.models import (
     Transaction,
     new_id,
 )
-from app.reporting.models import Run
+from app.reporting.models import Report, Run
 from app.reporting.schedule import Slot, periods
-from app.reporting.store import Manual, Revision, materialize, persist
+from app.reporting.store import Manual, Prepared, Revision, materialize, persist
 from tests.conftest import alembic_config
 from tests.migrations.test_push import seed as seed_device
 from tests.services.test_push_devices import setup_owners
 from tests.services.test_report_store import DUE, prepare, record_slot
+from tests.services.test_reporting_domain import snapshot as snapshot_fixture  # noqa: F401
 
 TABLES = ("si_schedules", "si_runs", "si_requests", "si_reports")
 
@@ -285,3 +287,208 @@ async def test_outbox_guard_requires_scheduled_first_revision_slot_and_consent(
                 ("report/" + second.id,),
             )
         assert not db.execute("PRAGMA foreign_key_check").fetchall()
+
+
+async def test_bulk_baseline_cannot_point_into_the_future(database):
+    await setup_owners(database)
+    async with database.session_factory.begin() as session:
+        old = await record_slot(session, DUE.replace(month=8, day=15))
+        current = await record_slot(session)
+        updated = await persist(
+            session,
+            "a",
+            prepare(windows=periods(Slot(old.slot_date, old.generated_at, 1))),
+            Revision(new_id(), old.id),
+        )
+    await database.dispose()
+    with closing(sqlite3.connect(database.engine.url.database)) as db, db:
+        db.row_factory = sqlite3.Row
+        db.execute("PRAGMA foreign_keys=ON")
+        revision = dict(
+            id=new_id(),
+            revision=2,
+            prior_revision_id=current.id,
+            previous_report_id=updated.id,
+            snapshot_json=json.dumps(
+                current.snapshot | {"previous_report_id": updated.id}
+            ),
+        )
+        with pytest.raises(sqlite3.IntegrityError, match="si_reports_baseline"):
+            clone(db, "si_reports", current.id, **revision)
+        clone(
+            db,
+            "si_reports",
+            current.id,
+            **revision,
+            generated_at=updated.generated_at.isoformat(),
+        )
+
+
+async def test_bulk_snapshot_structure_and_privacy(database, snapshot_fixture):  # noqa: F811
+    await setup_owners(database)
+    async with database.session_factory.begin() as session:
+        first = await record_slot(session)
+    await database.dispose()
+    rich = snapshot_fixture.to_json_dict()
+    item = rich["items"][0]
+    item["reasons"][0]["facts"]["amounts"] = [
+        None,
+        False,
+        "label",
+        {"currency": "USD", "cents": -10},
+    ]
+    item["history"][0]["mask"] = "0042"
+    payload = first.snapshot | {
+        k: rich[k]
+        for k in (
+            "totals",
+            "sources",
+            "items",
+            "renewals",
+            "upcoming_count",
+            "changes",
+        )
+    }
+    encoded = json.dumps(payload)
+    with closing(sqlite3.connect(database.engine.url.database)) as db, db:
+        db.row_factory = sqlite3.Row
+        db.execute("PRAGMA foreign_keys=ON")
+
+        def insert(value):
+            clone(
+                db,
+                "si_reports",
+                first.id,
+                id=new_id(),
+                revision=2,
+                prior_revision_id=first.id,
+                snapshot_json=value,
+            )
+
+        def reject(value):
+            with pytest.raises(sqlite3.IntegrityError, match="si_reports_values"):
+                insert(value)
+            restored = Report(
+                owner_id="a",
+                generation=0,
+                decision_version=0,
+                generated_at=DUE,
+                snapshot_json=value,
+            )
+            with pytest.raises(ValueError, match="Invalid stored report snapshot"):
+                _ = restored.snapshot
+
+        for before, after in (
+            ('"start": "2026-08-01"', '"start": "2026-08-01", "start": "2020-01-01"'),
+            ('"count":', '"count": 99, "cou\\u006et":'),
+            ('"mask": "0042"', '"mask": "0042", "mask": "1234567890123456"'),
+        ):
+            bad = encoded.replace(before, after, 1)
+            assert bad != encoded
+            reject(bad)
+        for patch in (
+            {"mask": "0000000000000000", "expected": 23, "descriptor": "synthetic"},
+            item | {"descriptor": "synthetic"},
+            item | {"mask": "１２３４"},
+            item | {"mask": "1234\x00more"},
+            item | {"expected": 23},
+            item | {"name": "1234-5678-9012-3456"},
+            item | {"institution": "１１１１ ٢٢٢٢ 3333 ⁴⁴⁴⁵"},
+            item | {"reasons": [{"code": "test", "facts": {"descriptor": "raw"}}]},
+            item | {"reasons": [{"code": "test", "facts": {"mask": "12345"}}]},
+            item | {"expected": {"currency": "USD", "cents": 0}},
+            item | {"monthly": {"currency": "EUR", "cents": 50}},
+            item | {"expected": {"currency": "ABC", "cents": 50}},
+            item | {"included": 1},
+            item | {"history": [item["history"][0] | {"mask": 1234}]},
+            item | {"history": [item["history"][0] | {"card": "1234 5678 9012 3456"}]},
+            item | {"last": item["last"] | {"descriptor": "synthetic"}},
+            item
+            | {"reasons": [{"code": "test", "facts": {"x": [{"descriptor": "raw"}]}}]},
+        ):
+            invalid = payload | {"items": [patch]}
+            reject(json.dumps(invalid))
+            with pytest.raises(ValueError):
+                Prepared("a", invalid, (0, 0), DUE)
+        assert Prepared("a", payload, (0, 0), DUE).data.to_json_dict() == payload
+        insert(encoded)
+        assert (
+            db.execute(
+                "SELECT snapshot_json FROM si_reports WHERE revision=2"
+            ).fetchone()[0]
+            == encoded
+        )
+
+
+async def test_report_events_retired_across_archive_migrations(database, monkeypatch):
+    await setup_owners(database)
+    async with database.session_factory.begin() as session:
+        reports = [
+            await record_slot(session, due)
+            for due in (
+                DUE.replace(month=8),
+                DUE.replace(month=8, day=15),
+                DUE,
+                DUE.replace(day=15),
+            )
+        ]
+    path = database.engine.url.database
+    await database.dispose()
+    monkeypatch.delenv("DATABASE_URL", raising=False)
+    config = alembic_config(f"sqlite+pysqlite:///{path}")
+
+    def enqueue(db, row_id, report_id, due, state):
+        running = state == "running"
+        db.execute(
+            """INSERT INTO si_outbox(owner_id,id,event_id,device_id,device_version,
+            due_at,next_at,expires_at,state,attempts,claim_token,lease_until,sending_at)
+            VALUES('a',?,?,'device',1,?,?,?,?,?,?,?,?)""",
+            (
+                row_id,
+                "report/" + report_id,
+                due.isoformat(),
+                due.isoformat(),
+                (due + timedelta(days=1)).isoformat(),
+                state,
+                int(state != "queued"),
+                "sending" if running else None,
+                (due + timedelta(seconds=120)).isoformat() if running else None,
+                due.isoformat() if running else None,
+            ),
+        )
+
+    with closing(sqlite3.connect(path)) as db, db:
+        db.execute("PRAGMA foreign_keys=ON")
+        seed_device(db)
+        for report, state in zip(
+            reports, ("queued", "retry", "running", "accepted"), strict=True
+        ):
+            enqueue(db, state, report.id, report.generated_at, state)
+        db.execute("""INSERT INTO si_attempts(owner_id,id,outbox_id,number,claim_token,
+            started_at,ended_at,outcome,status) VALUES
+            ('a','send','running',1,'sending','2026-09-01',NULL,NULL,NULL),
+            ('a','sent','accepted',1,'past','2026-09-15','2026-09-15','accepted',201)""")
+    expected = {
+        "queued": "suppressed",
+        "retry": "suppressed",
+        "running": "unknown",
+        "accepted": "accepted",
+        "event": "running",
+    }
+    for target in ("0012", "0013"):
+        (command.downgrade if target == "0012" else command.upgrade)(config, target)
+        with closing(sqlite3.connect(path)) as db, db:
+            db.execute("PRAGMA foreign_keys=ON")
+            assert dict(db.execute("SELECT id,state FROM si_outbox")) == expected
+            assert set(db.execute("SELECT id,outcome,status FROM si_attempts")) == {
+                ("send", "unknown", None),
+                ("sent", "accepted", 201),
+                ("attempt", None, None),
+            }
+            assert not db.execute("PRAGMA foreign_key_check").fetchall()
+            if target == "0012":
+                enqueue(db, "legacy", new_id(), DUE, "queued")
+                expected["legacy"] = "suppressed"
+            else:
+                with pytest.raises(sqlite3.IntegrityError):
+                    db.execute("UPDATE si_outbox SET state='queued' WHERE id='legacy'")
