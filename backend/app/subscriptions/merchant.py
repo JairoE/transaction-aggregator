@@ -56,11 +56,13 @@ class Merchant:
 
     @property
     def key(self) -> tuple[str | None, str, str]:
-        return (
-            self.entity_id,
-            self.submerchant if self.entity_id else self.name,
-            self.plan,
-        )
+        if self.entity_id and not self.submerchant:
+            return self.entity_id, "", self.plan
+        return self.named_key
+
+    @property
+    def named_key(self) -> tuple[str | None, str, str]:
+        return self.entity_id, self.name, self.plan
 
 
 def identify(row: Evidence) -> Merchant | None:
@@ -71,15 +73,12 @@ def identify(row: Evidence) -> Merchant | None:
         if merchant != descriptor:
             return None  # conflicting explicit submerchants
     entity = row.merchant_id or None
-    # An explicit processor payee outranks an alias, even one we don't
-    # recognize as a processor. A prefix echoing an ordinary merchant
-    # adds no identity information and must not break entity-based renames.
+    # A provider can echo the payee in merchant while the entity identifies
+    # the processor. Keep the payee even when the two names agree.
     explicit_payee = descriptor if descriptor_processor else ""
     name = explicit_payee or merchant or descriptor
     submerchant = ""
-    if merchant_processor or (
-        descriptor_processor and (not merchant or name != merchant)
-    ):
+    if merchant_processor or explicit_payee:
         if name in {"", "payment", "purchase", "online payment", "recurring payment"}:
             return None
         submerchant = name

@@ -271,6 +271,36 @@ def test_shared_processor_alias_cannot_merge_payees(merchant, entity):
     assert tracks(group(rows, END)) == {("1", "3", "5"), ("2", "4", "6")}
 
 
+@pytest.mark.parametrize("entity", ["entity", None])
+def test_echoed_payees_stay_distinct_even_with_plain_descriptors(entity):
+    rows = [
+        charge(
+            str(m),
+            m,
+            merchant=payee,
+            merchant_id=entity if m <= 2 else "entity",
+            descriptor=f"PAYPAL*{payee}" if m <= 2 else payee,
+        )
+        for m, payee in enumerate(["Music", "Books"] * 3, 1)
+    ]
+    result = group(rows, END)
+    assert tracks(result) == {("1", "3", "5"), ("2", "4", "6")}
+    assert all("processor_payee" in codes(c) for c in result.groups)
+    assert result == group(rows[::-1] + rows[:2], END)
+
+
+def test_ordinary_entity_rename_remains_one_track():
+    rows = [
+        charge("old"),
+        charge("new", 2, merchant="Studio Plus", descriptor="New Service"),
+    ]
+    assert tracks(group(rows, END)) == {("old", "new")}
+    processor = charge("wallet", 3, descriptor="SQ*Studio")
+    assert tracks(group([processor, *rows], END)) == {("old", "new", "wallet")}
+    # The processor alone cannot establish that Studio became Studio Plus.
+    assert tracks(group([processor, rows[1]], END)) == {("new",), ("wallet",)}
+
+
 @pytest.mark.parametrize("missing", [2, 23])
 def test_two_phases_survive_one_missing_observation(missing):
     rows = [
@@ -305,6 +335,36 @@ def test_ambiguous_unpaired_month_is_not_assigned_by_input_order():
     rows = [charge(f"{m}-{d}", m, d) for m in range(1, 4) for d in (3, 9)]
     rows.extend([charge("clear", 4, 3), charge("unclear", 5, 6)])
     assert tracks(group(rows, END)) == {tuple(row.id for row in rows)}
+
+
+def test_price_jitter_does_not_fragment_two_recurring_calendar_phases():
+    rows = [
+        charge(f"{m}-{d}", m, d, amount=price + 10 * (m % 2))
+        for m in range(1, 7)
+        for d, price in ((2, 1200), (6, 1220))
+    ]
+    result = group(rows, END)
+    assert tracks(result) == {tuple(f"{m}-{d}" for m in range(1, 7)) for d in (2, 6)}
+    assert all("concurrent_phases" in codes(c) for c in result.groups)
+    assert result == group(rows[::-1], END)
+
+
+def test_an_isolated_visit_outside_both_phases_stays_visible():
+    rows = [charge(f"{m}-{d}", m, d) for m in range(1, 7) for d in (2, 23)]
+    extra = charge("extra", 2, 12)
+    result = group([*rows, extra], END)
+    assert tracks(result) == tracks(group(rows, END)) | {("extra",)}
+    assert "unmatched_phase" in codes(
+        next(c for c in result.groups if c.key == "extra")
+    )
+    assert result == group([extra, *reversed(rows)], END)
+
+
+@pytest.mark.parametrize("days", [(3,), (12, 12)])
+def test_ambiguous_or_repeated_extra_visits_remain_contradictions(days):
+    rows = [charge(f"{m}-{d}", m, d) for m in range(1, 7) for d in (2, 23)]
+    rows.extend(charge(f"extra-{m}", m, day) for m, day in enumerate(days, 1))
+    assert len(group(rows, END).groups) == 1
 
 
 @pytest.mark.parametrize("amount", [1220, 1260])

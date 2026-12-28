@@ -60,7 +60,10 @@ def non_spend_kind(row: Evidence) -> StreamKind | None:
         or re.search(r"\bcard (?:payment|pmt)(?: online)?(?: \d+)?$", descriptor)
         or (
             category == "loan payments"
-            and re.search(r"\bcard (?:payment|pmt)\b", descriptor)
+            and re.search(
+                r"\bcard (?:payment|pmt) (?:to|from|via|received|ending|bank)\b",
+                descriptor,
+            )
         )
     ):
         return StreamKind.CARD_PAYMENT
@@ -182,21 +185,18 @@ def eligible(rows: Sequence[Evidence], as_of: date) -> Eligible:
     )
 
 
-def _replacement_key(row: Evidence) -> tuple | None:
+def _replacement_keys(row: Evidence) -> tuple[tuple, ...]:
     if (
         row.posted_date is None
         or row.amount_cents <= 0
         or not is_supported_currency(currency_bucket(row))
         or (merchant := identify(row)) is None
     ):
-        return None
-    return (
-        row.card_id,
-        row.currency,
-        row.amount_cents,
-        merchant.key,
-        non_spend_kind(row),
-    )
+        return ()
+    # An ordinary descriptor can match a processor descriptor by exact
+    # payee. Only two ordinary descriptors can match by entity alone.
+    common = (row.card_id, row.currency, row.amount_cents, non_spend_kind(row))
+    return tuple((common, key) for key in {merchant.key, merchant.named_key})
 
 
 def replacement_pairs(
@@ -210,12 +210,12 @@ def replacement_pairs(
     """
     old = {row.id: row for row in removed}
     pairs: dict[str, list[str]] = defaultdict(list)
-    possible: dict[str, list[str]] = defaultdict(list)
+    possible: dict[str, set[str]] = defaultdict(set)
     # Index by the exact fields required for a fuzzy replacement. Look up
     # seven civil dates per addition instead of scanning all removed rows.
     index = defaultdict(list)
     for prior in removed:
-        if (key := _replacement_key(prior)) is not None:
+        for key in _replacement_keys(prior):
             index[key, prior.posted_date.toordinal()].append(prior.id)
     for row in added:
         if row.id in old:
@@ -223,12 +223,13 @@ def replacement_pairs(
         elif row.predecessor_id is not None:
             if row.predecessor_id in old:
                 pairs[row.predecessor_id].append(row.id)
-        elif (key := _replacement_key(row)) is not None:
-            for delta in range(-3, 4):
-                for prior_id in index.get(
-                    (key, row.posted_date.toordinal() + delta), ()
-                ):
-                    possible[prior_id].append(row.id)
+        else:
+            for key in _replacement_keys(row):
+                for delta in range(-3, 4):
+                    for prior_id in index.get(
+                        (key, row.posted_date.toordinal() + delta), ()
+                    ):
+                        possible[prior_id].add(row.id)
 
     # Explicit links win. For all other links require uniqueness on BOTH ends.
     choices = possible | pairs
@@ -238,8 +239,10 @@ def replacement_pairs(
             claimed[new] += 1
     return tuple(
         sorted(
-            (prior, matches[0])
+            (prior, new)
             for prior, matches in choices.items()
-            if len(matches) == 1 and claimed[matches[0]] == 1
+            if len(matches) == 1
+            for new in matches
+            if claimed[new] == 1
         )
     )

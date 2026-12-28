@@ -18,7 +18,7 @@ from app.reporting.domain import Evidence, Reason
 from .eligibility import Excluded, currency_bucket, eligible, non_spend_kind
 from .merchant import Merchant, identify
 
-GROUPING_VERSION = "3"
+GROUPING_VERSION = "4"
 
 
 @dataclass(frozen=True, slots=True)
@@ -60,9 +60,7 @@ def _phase_tracks(rows: list[Evidence]) -> list[list[Evidence]]:
     paired = [month for month in months.values() if len(month) == 2]
     if len(paired) < 2:
         return [rows]
-    if any(len(month) > 2 for month in months.values()) or any(
-        _gap(*month) < 3 for month in paired
-    ):
+    if any(_gap(*month) < 3 for month in paired):
         return [rows]
 
     phases = [list(phase) for phase in zip(*paired, strict=True)]
@@ -72,16 +70,25 @@ def _phase_tracks(rows: list[Evidence]) -> list[list[Evidence]]:
         (min(r.posted_date.day for r in phase), max(r.posted_date.day for r in phase))
         for phase in phases
     ]
+    extra = []
     for month in months.values():
-        if len(month) == 1:
-            row = month[0]
+        if len(month) == 2:
+            continue
+        assigned = set()
+        for row in month:
             candidates = [
                 i
                 for i, (low, high) in enumerate(bounds)
                 if high - 4 <= row.posted_date.day <= low + 4
             ]
-            if len(candidates) != 1:
+            # Permit one visit outside both windows only in a month where
+            # both regular postings are independently identifiable.
+            if not candidates and len(month) == 3 and not extra:
+                extra.append(row)
+                continue
+            if len(candidates) != 1 or candidates[0] in assigned:
                 return [rows]
+            assigned.add(candidates[0])
             phases[candidates[0]].append(row)
 
     spreads = []
@@ -93,11 +100,14 @@ def _phase_tracks(rows: list[Evidence]) -> list[list[Evidence]]:
         return [rows]
     # Fixed calendar days favor two phases. Otherwise a plausible fortnightly
     # run (including a skipped posting) stays together for the detector.
+    regular = (r for r in rows if r not in extra)
     if any(spreads) and all(
         10 <= gap <= 18 or 24 <= gap <= 32
-        for gap in (_gap(a, b) for a, b in pairwise(rows))
+        for gap in (_gap(a, b) for a, b in pairwise(regular))
     ):
         return [rows]
+    if extra:
+        phases.append(extra)
     return phases
 
 
@@ -158,6 +168,14 @@ def _tracks(rows: list[Evidence]) -> tuple[list[list[Evidence]], str | None]:
     # Non-overlapping levels (including introductory prices) remain one track.
     prices = _price_levels(rows)
     repeated = [level for level in prices if len(level) >= 2]
+    # Co-billing can turn slight price jitter into several exact levels.
+    # Favor two established calendar phases within one stable price band.
+    if len(repeated) > 2:
+        amounts = [r.amount_cents for r in rows]
+        if compatible_price(max(amounts), min(amounts)):
+            phases = _phase_tracks(rows)
+            if len(phases) > 1:
+                return phases, "concurrent_phases"
     # One incidental price must not erase two recurring plans. Keep frequent
     # visits or multiple unexplained prices together as contradictory evidence.
     if (
@@ -264,6 +282,8 @@ def _candidates(
         reasons = [*common, Reason("observations", (("count", len(track)),))]
         if splits[i] == "concurrent_amounts" and len(track) == 1:
             reasons.append(Reason("unmatched_amount"))
+        elif splits[i] == "concurrent_phases" and len(track) == 1:
+            reasons.append(Reason("unmatched_phase"))
         elif splits[i]:
             reasons.append(Reason(splits[i]))
         if len({row.card_id for row in track}) > 1:
@@ -276,6 +296,27 @@ def _candidates(
             )
         candidates.append(Candidate(keys[i], tuple(track), tuple(reasons)))
     return candidates, disputed
+
+
+def _payee_tracks(
+    rows: list[Evidence], names: dict[str, Merchant]
+) -> list[list[Evidence]]:
+    """Resolve processor evidence within one entity or fallback name."""
+    payees = {names[r.id].submerchant for r in rows if names[r.id].submerchant}
+    if not payees:
+        return [rows]
+    # Preserve ordinary entity renames if a direct posting independently
+    # identifies the sole processor payee. Never bridge two explicit payees.
+    if len(payees) == 1 and any(
+        m.entity_id and not m.submerchant and m.name in payees
+        for m in (names[r.id] for r in rows)
+    ):
+        return [rows]
+    tracks = defaultdict(list)
+    for row in rows:
+        name = names[row.id].name
+        tracks[name if name in payees else None].append(row)
+    return list(tracks.values())
 
 
 def group(rows: Sequence[Evidence], as_of: date) -> Grouping:
@@ -301,7 +342,7 @@ def group(rows: Sequence[Evidence], as_of: date) -> Grouping:
         if merchant.entity_id and merchant.name:
             entities[
                 currency_bucket(row), kinds.get(row.id), merchant.name, merchant.plan
-            ].add(merchant.key)
+            ].add(merchant.entity_id)
 
     buckets = defaultdict(list)
     for row in observations:
@@ -311,29 +352,28 @@ def group(rows: Sequence[Evidence], as_of: date) -> Grouping:
         bucket = currency_bucket(row)
         kind = kinds.get(row.id)
         options = entities[bucket, kind, merchant.name, merchant.plan]
-        key = merchant.key
-        ambiguous = False
-        if not merchant.entity_id and options:
-            if len(options) == 1:
-                key = next(iter(options))
-            else:
-                ambiguous = True
+        entity = merchant.entity_id
+        ambiguous = not entity and len(options) > 1
+        if not entity and len(options) == 1:
+            entity = next(iter(options))
+        key = entity, "" if entity else merchant.name, merchant.plan
         buckets[bucket, key, kind, ambiguous].append(row)
 
     groups = []
-    for (bucket, _, kind, ambiguous), purchases in buckets.items():
-        reasons = [
-            Reason(code) for code in sorted({names[r.id].basis for r in purchases})
-        ]
-        if ambiguous:
-            reasons.append(Reason("ambiguous_merchant"))
-        if kind:
-            reasons.append(Reason(kind.value))
-        if bucket == "legacy_unknown":
-            reasons.append(Reason("legacy_unknown"))
-        candidates, conflicts = _candidates(purchases, reasons)
-        groups.extend(candidates)
-        disputed.update(conflicts)
+    for (bucket, _, kind, ambiguous), entries in buckets.items():
+        for purchases in _payee_tracks(entries, names):
+            reasons = [
+                Reason(code) for code in sorted({names[r.id].basis for r in purchases})
+            ]
+            if ambiguous:
+                reasons.append(Reason("ambiguous_merchant"))
+            if kind:
+                reasons.append(Reason(kind.value))
+            if bucket == "legacy_unknown":
+                reasons.append(Reason("legacy_unknown"))
+            candidates, conflicts = _candidates(purchases, reasons)
+            groups.extend(candidates)
+            disputed.update(conflicts)
 
     return Grouping(
         tuple(sorted(groups, key=lambda g: g.key)),

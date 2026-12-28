@@ -54,13 +54,24 @@ def test_shared_processor_id_cannot_link_different_payees(processor):
 
 
 def test_entity_survives_descriptor_and_name_changes_but_not_plan_changes():
-    row = replace(ROW, merchant_id="entity", merchant="Sample", descriptor="SQ*Sample")
+    row = replace(
+        ROW, merchant_id="entity", merchant="Sample", descriptor="Sample POS 42"
+    )
     renamed = replace(row, merchant="Sample Plus", descriptor="NEW SERVICE")
     assert identify(row).key == identify(renamed).key
     assert (
         identify(replace(row, descriptor="Plan 1")).key
         != identify(replace(row, descriptor="Plan 2")).key
     )
+
+
+def test_echoed_processor_payee_is_part_of_identity_even_with_an_entity():
+    row = replace(ROW, merchant_id="entity", merchant="Sample", descriptor="SQ*Sample")
+    renamed = replace(row, merchant="Sample Plus", descriptor="NEW SERVICE")
+    other = replace(row, merchant="Sample Plus", descriptor="SQ*Sample Plus")
+    assert identify(row).key == identify(replace(row, merchant="Square")).key
+    assert identify(row).key != identify(other).key
+    assert identify(row).key != identify(renamed).key
 
 
 def test_same_fallback_key_across_name_and_descriptor():

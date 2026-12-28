@@ -199,6 +199,28 @@ def test_payment_abbreviation_with_primary_category_and_named_service(name):
 
 
 @pytest.mark.parametrize(
+    "merchant",
+    ["Credit Card Payment Services", "Credit Card Payment Services Monthly Plan 2"],
+)
+def test_primary_loan_category_does_not_convert_a_named_plan_to_payment(merchant):
+    row = replace(
+        ROW,
+        merchant=merchant,
+        descriptor="CREDIT CARD PAYMENT SERVICES MONTHLY PLAN 2",
+        category="Loan Payments",
+    )
+    assert eligible([row], DAY).purchases == (row,)
+
+
+@pytest.mark.parametrize(
+    "descriptor", ["CREDIT CARD PAYMENT TO ISSUER", "CARD PMT BANK"]
+)
+def test_loan_category_with_card_payment_instruction_is_non_spend(descriptor):
+    row = replace(ROW, descriptor=descriptor, category="Loan Payments")
+    assert eligible([row], DAY).non_spend == (row,)
+
+
+@pytest.mark.parametrize(
     "descriptor",
     ["ACH CREDIT CARD PMT BANK", "CREDIT CARD PAYMENT ONLINE", "ACH CREDIT CARD PMT"],
 )
@@ -207,6 +229,17 @@ def test_explicit_payment_instruction_with_reference_and_missing_category(descri
     result = eligible([row], DAY)
     assert result.non_spend == (row,)
     assert not result.purchases
+
+
+def test_correction_can_change_descriptor_format_but_not_processor_payee():
+    music = replace(ROW, merchant="Music", descriptor="PAYPAL*Music")
+    books = replace(ROW, id="b", merchant="Books", descriptor="PAYPAL*Books")
+    direct = replace(music, id="c", descriptor="Music POS 123")
+    assert replacement_pairs([music], [books]) == ()
+    assert replacement_pairs([direct], [books]) == ()
+    assert replacement_pairs([direct], [music]) == (("c", "a"),)
+    assert replacement_pairs([music], [direct]) == (("a", "c"),)
+    assert replacement_pairs([direct, music], [replace(music, id="d")]) == ()
 
 
 @pytest.mark.parametrize("merchant", ["PayPal Inc", "PayPal Holdings, Inc.", "Wallet"])
