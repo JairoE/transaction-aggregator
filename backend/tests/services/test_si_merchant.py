@@ -244,3 +244,64 @@ def test_plan_is_never_itself_a_processor_payee(label, entity):
     assert named.name == "studio"
     conflict = replace(row, merchant="SQ*Books", descriptor=f"SQ*Studio {label}")
     assert identify(conflict) is None
+
+
+@pytest.mark.parametrize(
+    "metadata",
+    [
+        "POS 12345",
+        "Terminal #23456",
+        "Term No 34567",
+        "Order ID 1234",
+        "Ord Number: A45",
+        "TXN 12345",
+        "Transaction-123",
+        "Ref 1234",
+        "Ref: #1234",
+        "Reference No. 4321",
+        "POS 12345 REF 1234",
+        "/ 1234",
+        "#12345",
+    ],
+)
+@pytest.mark.parametrize("prefix", ["", "SQ*", "SQ * ", "SQ:", "SQ/", "SQ#", "SQ-"])
+def test_administrative_suffix_cannot_supply_a_processor_payee(prefix, metadata):
+    row = replace(ROW, merchant_id="processor", merchant="SQ")
+    for base in ("", "Online Payment ", "Visa Debit Card Purchase 4321 "):
+        field = prefix + base + metadata
+        assert identify(replace(row, descriptor=field)) is None
+        assert identify(replace(row, merchant=field, descriptor="SQ")) is None
+        named = identify(replace(row, merchant="SQ*Studio", descriptor=field))
+        assert named.name == named.submerchant == "studio"
+
+
+@pytest.mark.parametrize(
+    "wrapper", [" {} ", "({})", "[{}]", "{{{}}}", ",{},", ";{};", "|{}|"]
+)
+@pytest.mark.parametrize("suffix", ["POS 12345", "REF ID AB42", "ORDER #456"])
+def test_plan_delimiters_do_not_interfere_with_terminal_metadata(wrapper, suffix):
+    plan = wrapper.format("Plan ID X-01")
+    for payee in ("Studio 54", "Online Payment"):
+        base = f"SQ*{payee}"
+        expected = identify(replace(ROW, merchant=base, descriptor="Plan ID X-01"))
+        if payee == "Studio 54":
+            assert expected.named_key == (None, "studio 54", "plan x-01")
+        else:
+            assert expected is None
+        for left, right in (
+            (base, f"{base} {suffix}{plan}"),
+            (base + plan, f"{base} {suffix}"),
+            (base, f"{base}{plan} {suffix}"),
+            (base, f"SQ*{plan}{payee} {suffix}"),
+            (base, f"SQ*{suffix}{plan}"),
+        ):
+            assert identify(replace(ROW, merchant=left, descriptor=right)) == expected
+            assert identify(replace(ROW, merchant=right, descriptor=left)) == expected
+
+
+@pytest.mark.parametrize(
+    "name", ["Studio 54", "Post365", "Termite42", "Order Number Nine", "Refinery 55"]
+)
+def test_administrative_labels_must_not_consume_product_names(name):
+    identity = identify(replace(ROW, merchant="SQ", descriptor=f"SQ*{name}"))
+    assert identity.name == name.casefold()

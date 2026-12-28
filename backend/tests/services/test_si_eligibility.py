@@ -433,3 +433,34 @@ def test_same_entity_cannot_override_distinct_compound_plans(first, second):
 def test_no_correction_between_anonymous_plan_labels():
     anonymous = replace(ROW, merchant="PayPal", descriptor="PAYPAL * Plan ID 12345")
     assert replacement_pairs([anonymous], [replace(anonymous, id="b")]) == ()
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "PAYPAL*TERMINAL 12345",
+        "PAYPAL* TERMINAL 12345",
+        "PAYPAL*ORDER ID 1234",
+        "TERMINAL 12345",
+        "ONLINE PAYMENT TERMINAL 12345",
+        "PAYPAL*TXN 12345",
+        "PAYPAL*REF 1234",
+        "PAYPAL*ONLINE PAYMENT POS 4321 (Plan ID X-01)",
+    ],
+)
+@pytest.mark.parametrize("merchant", ["PayPal", None, "Online Payment"])
+def test_administrative_numbers_cannot_authorize_replacements(text, merchant):
+    old = replace(ROW, merchant=merchant, descriptor=text)
+    assert replacement_pairs([old], [replace(old, id="b")]) == ()
+
+
+def test_volatile_reference_and_plan_placement_do_not_change_replacement():
+    old = replace(
+        ROW, merchant="SQ*Shop", descriptor="SQ*Shop POS 12345 (Plan ID X-01)"
+    )
+    new = replace(
+        old, id="b", merchant="SQ*Shop [Plan ID X-01]", descriptor="SQ*Shop REF 456"
+    )
+    assert replacement_pairs([old], [new]) == (("a", "b"),)
+    for other in ("SQ*Shop [Plan ID X-02]", "SQ*Books [Plan ID X-01]"):
+        assert replacement_pairs([old], [replace(new, merchant=other)]) == ()

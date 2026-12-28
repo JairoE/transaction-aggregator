@@ -18,7 +18,7 @@ from app.reporting.domain import Evidence, Reason
 from .eligibility import Excluded, currency_bucket, eligible, non_spend_kind
 from .merchant import Merchant, identify
 
-GROUPING_VERSION = "7"
+GROUPING_VERSION = "8"
 
 
 @dataclass(frozen=True, slots=True)
@@ -228,7 +228,10 @@ def _card_tracks(rows: list[Evidence]) -> list[list[Evidence]]:
 
 
 def _nearby_pairs(
-    tracks: list[list[Evidence]], partitions: list[str], names: dict[str, Merchant]
+    tracks: list[list[Evidence]],
+    partitions: list[str],
+    names: dict[str, Merchant],
+    review_only: set[str],
 ):
     """Compare within exact partitions, plus labeled vs unlabeled postings."""
     indexed = sorted(
@@ -236,7 +239,9 @@ def _nearby_pairs(
         key=lambda pair: (pair[1].posted_date, pair[1].id),
     )
     # A processor entity alone cannot establish that two payees are related.
-    processor = any(names[row.id].submerchant for _, row in indexed)
+    processor = any(
+        names[row.id].submerchant for _, row in indexed if row.id not in review_only
+    )
     exact = defaultdict(list)
     by_label = defaultdict(list)
     for j, second in indexed:
@@ -248,19 +253,29 @@ def _nearby_pairs(
             same = exact.get((day - delta, partitions[j]), ())
             other = by_label.get((day - delta, not labeled, service), ())
             for i, first in chain(same, other):
+                # A name-only cross-plan match cannot establish a rename.
+                if names[first.id].name != merchant.name and (
+                    first.id in review_only or second.id in review_only
+                ):
+                    continue
                 yield i, first, j, second, delta
         exact[day, partitions[j]].append((j, second))
         by_label[day, labeled, service].append((j, second))
 
 
 def _duplicates(
-    tracks: list[list[Evidence]], partitions: list[str], names: dict[str, Merchant]
+    tracks: list[list[Evidence]],
+    partitions: list[str],
+    names: dict[str, Merchant],
+    review_only: set[str],
 ) -> tuple[dict[int, set[int]], set[str]]:
     """Collect both sides of a possible same-slot payment, without choosing a winner."""
     peers = defaultdict(set)
     disputed = set()
     drift = [_drift(_typical_gap(track) or 30) for track in tracks]
-    for i, first, j, second, delta in _nearby_pairs(tracks, partitions, names):
+    for i, first, j, second, delta in _nearby_pairs(
+        tracks, partitions, names, review_only
+    ):
         if first.card_id == second.card_id:
             if delta or first.amount_cents != second.amount_cents:
                 continue
@@ -279,7 +294,10 @@ def _duplicates(
 
 
 def _candidates(
-    rows: list[Evidence], names: dict[str, Merchant], common: list[Reason]
+    rows: list[Evidence],
+    names: dict[str, Merchant],
+    common: list[Reason],
+    review_only: set[str],
 ) -> tuple[list[Candidate], set[str]]:
     tracks = []
     splits = []
@@ -288,7 +306,9 @@ def _candidates(
     # and card changes independently inside each exact plan.
     plans = defaultdict(list)
     for row in rows:
-        plans[names[row.id].plan].append(row)
+        merchant = names[row.id]
+        fallback = merchant.name if row.id in review_only else ""
+        plans[merchant.plan, fallback].append(row)
     for plan in plans.values():
         for payee in _payee_tracks(plan, names):
             for card_track in _card_tracks(payee):
@@ -296,7 +316,7 @@ def _candidates(
                 tracks.extend(parts)
                 splits.extend([split] * len(parts))
                 partitions.extend([payee[0].id] * len(parts))
-    peers, disputed = _duplicates(tracks, partitions, names)
+    peers, disputed = _duplicates(tracks, partitions, names, review_only)
     # The first stable source ID is unique across the partition and carries
     # no raw provider text. A different cutoff can change this grouping hint.
     keys = [track[0].id for track in tracks]
@@ -355,6 +375,7 @@ def group(rows: Sequence[Evidence], as_of: date) -> Grouping:
     disputed = set(selected.disputed_ids)
     names: dict[str, Merchant] = {}
     entities = defaultdict(set)
+    families = defaultdict(set)
     observations = selected.purchases + selected.non_spend
     kinds = {row.id: non_spend_kind(row) for row in selected.non_spend}
     for row in observations:
@@ -365,22 +386,29 @@ def group(rows: Sequence[Evidence], as_of: date) -> Grouping:
             continue
         names[row.id] = merchant
         if merchant.entity_id and merchant.name:
-            entities[
-                currency_bucket(row), kinds.get(row.id), merchant.name, merchant.plan
-            ].add(merchant.entity_id)
+            family = currency_bucket(row), kinds.get(row.id), merchant.name
+            entities[family, merchant.plan].add(merchant.entity_id)
+            families[family].add(merchant.entity_id)
 
     buckets = defaultdict(list)
+    review_only = set()
     for row in observations:
         if row.id not in names:
             continue
         merchant = names[row.id]
         bucket = currency_bucket(row)
         kind = kinds.get(row.id)
-        options = entities[bucket, kind, merchant.name, merchant.plan]
+        family = bucket, kind, merchant.name
+        options = entities[family, merchant.plan]
         entity = merchant.entity_id
         ambiguous = not entity and len(options) > 1
         if not entity and len(options) == 1:
             entity = next(iter(options))
+        elif not entity and not options and len(families[family]) == 1:
+            # Broaden duplicate review only. Keep this name in its original,
+            # separate track even if the entity also has same-plan aliases.
+            entity = next(iter(families[family]))
+            review_only.add(row.id)
         key = entity, "" if entity else merchant.name
         buckets[bucket, key, kind, ambiguous].append(row)
 
@@ -393,7 +421,7 @@ def group(rows: Sequence[Evidence], as_of: date) -> Grouping:
             reasons.append(Reason(kind.value))
         if bucket == "legacy_unknown":
             reasons.append(Reason("legacy_unknown"))
-        candidates, conflicts = _candidates(entries, names, reasons)
+        candidates, conflicts = _candidates(entries, names, reasons, review_only)
         groups.extend(candidates)
         disputed.update(conflicts)
 

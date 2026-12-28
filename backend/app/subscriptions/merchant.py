@@ -10,9 +10,10 @@ from app.reporting.domain import Evidence
 
 # Do not remove bare numbers, including product names and plan numbers.
 _SUFFIX = re.compile(
-    r"(?:\s+(?:pos|terminal|term|order|ord|txn|transaction|ref)"
-    r"(?:\s+(?:id|no|number))?\s*[:#-]?\s*(?=[\w-]*\d)[\w-]+"
-    r"|\s*/\s*\d{4,}|\s+#\d{5,})\s*$"
+    r"(?:(?<!\S)(?:pos|terminal|term|order|ord|txn|transaction|ref|reference)"
+    r"(?=[\s:#\d-])(?:\s+(?:id|no\.?|number))?\s*(?::\s*)?[#-]?\s*"
+    r"(?=[\w-]*\d)[\w-]+"
+    r"|\s*/\s*\d{4,}|(?<!\S)#\d{5,})\s*$"
 )
 _PROCESSOR = re.compile(
     r"^(?:pay\s*pal|pp|stripe|sq|square|tst|toast|shopify|shop pay|"
@@ -27,7 +28,9 @@ _PROCESSOR = re.compile(
 # permit alphabetic IDs. Read one token with alphanumeric endpoints, bounded
 # by whitespace, list separators or brackets. Retain all internal punctuation
 # verbatim rather than guessing whether an unfamiliar component is disposable.
-_TOKEN_CHAR = r"[^\s,;|()\[\]{}]"
+_BOUNDARIES = ",;|()[]{}"
+_TOKEN_CHAR = rf"[^\s{re.escape(_BOUNDARIES)}]"
+_FIELD_BREAKS = str.maketrans(dict.fromkeys(_BOUNDARIES, " "))
 _PLAN = re.compile(
     r"(?:\b|(?<=_))(plan|tier|package)[\W_]*"
     r"(?:(?:identifier|id|code)(?=[\W_]|\d)[\W_]*"
@@ -72,26 +75,40 @@ def _words(text: str) -> str:
     return " ".join(words.split())
 
 
+def _strip_suffixes(text: str) -> tuple[str, bool]:
+    # After plan extraction, empty brackets and list separators are ordinary
+    # boundaries. Only complete, trailing administrative fields are removable.
+    text = text.translate(_FIELD_BREAKS).strip()
+    original = text
+    while suffix := _SUFFIX.search(text):
+        text = text[: suffix.start()].rstrip()
+    return text, text != original
+
+
 def normalize(value: str | None) -> str:
     # Classification still needs the full description, including plan text.
     text = _PLAN.sub(r"\1 \2", _fold(value))
-    return _words(_SUFFIX.sub("", text))
+    remainder, _ = _strip_suffixes(text)
+    return _words(remainder)
 
 
-def _payee(value: str | None, plans: set[str]) -> tuple[bool, str]:
-    """Collect labels before deciding whether this field supplies a payee."""
+def _payee(value: str | None, plans: set[str]) -> tuple[bool, str, bool]:
+    """Return processor presence, payee and whether metadata was removed."""
 
     def collect(match: re.Match[str]) -> str:
         plans.add(f"{match[1]} {match[2]}")
         return " "
 
-    text = _PLAN.sub(collect, _fold(value)).strip()
-    text = _SUFFIX.sub("", text)
+    text = _PLAN.sub(collect, _fold(value)).strip(" " + _BOUNDARIES)
     prefix = _PROCESSOR.match(text)
-    name = _words(text[prefix.end() :] if prefix else text)
+    remainder, metadata = _strip_suffixes(text[prefix.end() :] if prefix else text)
+    # A bare processor followed only by metadata has no payee delimiter.
+    if not prefix and _PROCESSOR.fullmatch(remainder):
+        return True, "", metadata
+    name = _words(remainder)
     if not any(c.isalpha() for c in name):
         name = ""
-    return bool(prefix), name
+    return bool(prefix), name, metadata
 
 
 @dataclass(frozen=True, slots=True)
@@ -118,10 +135,13 @@ def identify(row: Evidence) -> Merchant | None:
     """Return None for an anonymous processor, even when it has an entity ID."""
     # Repeated labels across fields are echoes. Keep every distinct value.
     plans: set[str] = set()
-    merchant_processor, merchant = _payee(row.merchant, plans)
-    descriptor_processor, descriptor = _payee(row.descriptor, plans)
+    merchant_processor, merchant, merchant_metadata = _payee(row.merchant, plans)
+    descriptor_processor, descriptor, descriptor_metadata = _payee(
+        row.descriptor, plans
+    )
     processor = merchant_processor or descriptor_processor
-    if processor:
+    metadata = merchant_metadata or descriptor_metadata
+    if processor or metadata:
         # Either field can supply the payee, even when the other is only a
         # processor prefix. Generic transaction labels supply no identity.
         merchant = _specific_payee(merchant)
@@ -135,7 +155,7 @@ def identify(row: Evidence) -> Merchant | None:
     explicit_payee = descriptor if descriptor_processor else ""
     name = explicit_payee or merchant or descriptor
     submerchant = ""
-    if not name and (processor or plans):
+    if not name and (processor or plans or metadata):
         return None
     if processor:
         submerchant = name

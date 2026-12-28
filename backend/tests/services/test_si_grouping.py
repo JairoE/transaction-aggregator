@@ -587,3 +587,62 @@ def test_plan_moves_between_fields_without_splitting_or_bridging_payees(entity):
     assert result.excluded == (Excluded("anonymous", "unspecific_merchant"),)
     assert not result.disputed_ids
     assert result == group(rows[::-1] + rows[:3], END)
+
+
+@pytest.mark.parametrize("prefix", ["PAYPAL*", ""])
+@pytest.mark.parametrize("missing", ["a", "b"])
+def test_missing_plan_and_entity_still_surface_a_unique_named_overlap(prefix, missing):
+    rows = [
+        charge(
+            key,
+            card=key,
+            merchant="PayPal" if prefix else "Studio",
+            descriptor=f"{prefix}Studio POS 1234{plan}",
+            merchant_id=None if key == missing else "entity",
+        )
+        for key, plan in (("a", " (Plan ID X-01)"), ("b", ""))
+    ]
+    result = group(rows, END)
+    assert tracks(result) == {("a",), ("b",)}
+    assert result.disputed_ids == ("a", "b")
+    assert result == group(rows[::-1] + rows, END)
+    for candidate in result.groups:
+        reason = next(r for r in candidate.reasons if r.code == "possible_duplicate")
+        assert dict(reason.facts) == {
+            "keys": ("b",) if candidate.key == "a" else ("a",),
+            "ids": (candidate.key,),
+        }
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        dict(descriptor="PAYPAL*Books"),
+        dict(descriptor="PAYPAL*Studio Plan 2"),
+        dict(merchant_id="other"),
+        dict(currency="EUR"),
+        dict(category="TRANSFER_OUT"),
+        dict(amount_cents=1800),
+    ],
+)
+def test_missing_entity_cannot_bypass_dispute_boundaries(change):
+    first = charge("a", merchant="PayPal", descriptor="PAYPAL*Studio Plan 1")
+    second = charge(
+        "b", card="B", merchant="PayPal", descriptor="PAYPAL*Studio", merchant_id=None
+    )
+    result = group([first, replace(second, **change)], END)
+    assert tracks(result) == {("a",), ("b",)}
+    assert not result.disputed_ids
+
+
+def test_cross_plan_name_never_selects_between_entities_or_merges_aliases():
+    first = charge("a", merchant="Studio", descriptor="Studio Plan 1")
+    missing = charge("b", card="B", merchant_id=None)
+    alias = charge("c", month=2, card="B", merchant="Books", descriptor="Books")
+    result = group([first, missing, alias], END)
+    assert tracks(result) == {("a",), ("b",), ("c",)}
+    assert result.disputed_ids == ("a", "b")
+    rival = replace(first, id="d", merchant_id="other")
+    ambiguous = group([first, missing, rival], END)
+    assert tracks(ambiguous) == {("a",), ("b",), ("d",)}
+    assert not ambiguous.disputed_ids
