@@ -97,19 +97,26 @@ def test_owner_boundaries_and_immutable_history(migrated_sqlite_path):
             [("a", "a@example.org"), ("b", "b@example.org")],
         )
         seed(db)
+        # A report without a durable slot now fails before the device checks.
+        # Use a distinct test event so only owner or registration version is wrong.
+        for owner, version in (("b", 1), ("a", 2)):
+            with pytest.raises(sqlite3.IntegrityError, match="si_outbox_consent"):
+                db.execute(
+                    """INSERT INTO si_outbox(owner_id,id,event_id,device_id,device_version,
+                          due_at,expires_at,next_at,test_fingerprint,test_key_id)
+                       VALUES (?,'other','test/8c0b48b8-2ffd-4bd9-92c0-a20c8bdd40a3','device',?,
+                          '2026-01-01','2026-01-01T00:05','2026-01-01',zeroblob(32),zeroblob(32))""",
+                    (owner, version),
+                )
         for query in (
             """INSERT INTO si_devices
                 SELECT 'b',id,label,enabled,registration_version,vapid_version,ciphertext,nonce,
                 key_version,key_id,fingerprint,status,registered_at,consent_since,last_accepted_at,last_failed_at
                 FROM si_devices""",
-            """INSERT INTO si_outbox(owner_id,id,event_id,device_id,device_version,due_at,expires_at,next_at)
-               VALUES ('b','other','report/id','device',1,'2026-01-01','2026-01-02','2026-01-01')""",
             """INSERT INTO si_attempts(owner_id,id,outbox_id,number,claim_token,started_at)
                VALUES ('b','other','event',1,'claim','2026-01-01')""",
             """INSERT OR REPLACE INTO si_attempts(owner_id,id,outbox_id,number,claim_token,started_at)
                VALUES ('a','other','event',1,'another','2026-01-01')""",
-            """INSERT INTO si_outbox(owner_id,id,event_id,device_id,device_version,due_at,expires_at,next_at)
-               VALUES ('a','other','report/id','device',2,'2026-01-01','2026-01-02','2026-01-01')""",
             "UPDATE si_devices SET registration_version=1.5",
             "UPDATE si_devices SET enabled=0",
             "UPDATE si_devices SET ciphertext=NULL",
