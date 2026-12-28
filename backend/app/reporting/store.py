@@ -18,6 +18,7 @@ from sqlalchemy import false, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import load_only
 
+from app.card_masks import normalize_card_mask
 from app.models import BankConnection, SyncJob
 from app.services.connection_health import classify_connection_health
 from app.subscriptions.models import State
@@ -201,6 +202,13 @@ def _decode(expected, value):
             return value
         return _decode(domain.Money, value)
     if expected is domain.Reason:
+        # Facts have dynamic keys, but cannot bypass the private field policy.
+        facts = value["facts"]
+        if {"descriptor", "card_number", "access_token"}.intersection(facts):
+            raise ValueError
+        mask = facts.get("mask")
+        if mask is not None and normalize_card_mask(mask) != mask:
+            raise ValueError
         return domain.Reason(
             _decode(str, value["code"]),
             tuple(
@@ -213,7 +221,7 @@ def _decode(expected, value):
                         fact,
                     ),
                 )
-                for key, fact in value["facts"].items()
+                for key, fact in facts.items()
             ),
         )
     if get_origin(expected) is UnionType:
@@ -266,6 +274,11 @@ class Prepared:
                 or not data.config_version.strip()
                 or data.confirmed_count > data.active_count
                 or any(item.version < 0 for item in data.items)
+                or any(
+                    domain._safe_bank_label(label) != label
+                    for item in data.items
+                    for label in (item.name, item.merchant)
+                )
                 or data.knowledge_at > now
                 or data.period.end_exclusive != data.as_of + timedelta(days=1)
                 or data.comparison.end_exclusive > data.period.start
@@ -355,7 +368,8 @@ async def baseline(
     slot_date: date | None,
     generated_at: datetime,
 ) -> Report | None:
-    """Latest committed revision of the latest earlier scheduled slot."""
+    """Latest committed revision known at preparation for an earlier slot."""
+    generated_at = utc_datetime(generated_at)
     return await session.scalar(
         select(Report)
         .join(
@@ -364,9 +378,8 @@ async def baseline(
         )
         .where(
             Report.owner_id == owner_id,
-            Report.slot_date < slot_date
-            if slot_date
-            else Run.due_at < utc_datetime(generated_at),
+            Report.generated_at <= generated_at,
+            Report.slot_date < slot_date if slot_date else Run.due_at < generated_at,
         )
         .order_by(Report.slot_date.desc(), Report.revision.desc())
         .limit(1)

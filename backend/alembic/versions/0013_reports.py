@@ -20,7 +20,28 @@ branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
 
 
+def _retire_report_events() -> None:
+    # No report survives crossing the 0012 boundary. A send already
+    # started has an unknown result. Never retry it or change closed attempts.
+    op.execute("""
+        UPDATE si_attempts AS a
+        SET ended_at = max(a.started_at, strftime('%Y-%m-%dT%H:%M:%S+00:00','now')),
+            outcome = CASE WHEN o.sending_at IS NULL THEN 'suppressed' ELSE 'unknown' END
+        FROM si_outbox AS o
+        WHERE a.owner_id = o.owner_id AND a.outbox_id = o.id
+          AND a.ended_at IS NULL AND o.event_id GLOB 'report/*'
+          AND o.state IN ('queued','retry','running')
+    """)
+    op.execute("""
+        UPDATE si_outbox
+        SET state = CASE WHEN sending_at IS NULL THEN 'suppressed' ELSE 'unknown' END,
+            sending_at = NULL, claim_token = NULL, lease_until = NULL
+        WHERE event_id GLOB 'report/*' AND state IN ('queued','retry','running')
+    """)
+
+
 def upgrade() -> None:
+    _retire_report_events()
     op.create_table(
         "si_reports",
         sa.Column("owner_id", sa.String(length=36), nullable=False),
@@ -328,6 +349,154 @@ def _protect_history() -> None:
     )
 
 
+# Freeze the v1 wire schema here. A leading ? allows explicit null, * means
+# an array, and only reason facts have arbitrary field names. Keep this
+# independent of future changes to the application dataclasses and of Python
+# SQL functions, which are unavailable to plain SQLite writers.
+_RECORDS = {
+    "snapshot": """
+        schema_version:int algorithm_version:text config_version:text as_of:date
+        knowledge_at:text generation:int decision_version:int period:period
+        comparison:period previous_report_id:?text active_count:int confirmed_count:int
+        candidate_count:int upcoming_count:int totals:*total renewals:*renewal
+        changes:*change items:*item sources:*source warnings:*text partial:bool
+    """,
+    "period": "start:date end_exclusive:date",
+    "money": "currency:currency cents:int",
+    "total": """
+        currency:currency actual_cents:?int prior_actual_cents:?int delta_cents:?int
+        monthly_cents:?count annual_cents:?count upcoming_cents:?count
+    """,
+    "renewal": "stream_id:text date:date amount:money",
+    "change": "kind:text stream_id:text related_id:?text before:atom after:atom",
+    "item": """
+        stream_id:text version:count name:label merchant:?label institution:?label
+        mask:?mask kind:kind frequency:?frequency confidence:confidence decision:text
+        lifecycle:lifecycle included:bool last:?charge previous:?charge expected:?money
+        next_date:?date monthly:?money annual:?money reasons:*reason history:*history
+        duplicate_ids:*text
+    """,
+    "charge": "date:date amount:money",
+    "history": "date:date amount:money role:role institution:?label card:?label mask:?mask",
+    "reason": "code:text facts:facts",
+    "source": """
+        connection_id:text institution:label cache_as_of:?text state:state action:action
+        warnings:*text earliest_posted_date:?date latest_posted_date:?date
+    """,
+}
+
+
+_CURRENCIES = """
+    AED AFN ALL AMD AOA ARS AUD AWG AZN BAM BBD BDT BMD BND BOB BRL
+    BSD BTN BWP BYN BZD CAD CDF CHF CNY COP CRC CUP CVE CZK DKK DOP
+    DZD EGP ERN ETB EUR FJD FKP GBP GEL GHS GIP GMD GTQ GYD HKD HNL
+    HTG HUF IDR ILS INR IRR JMD KES KGS KHR KPW KYD KZT LAK LBP LKR
+    LRD LSL MAD MDL MGA MKD MMK MNT MOP MRU MUR MVR MWK MXN MYR MZN
+    NAD NGN NIO NOK NPR NZD PAB PEN PGK PHP PKR PLN QAR RON RSD RUB
+    SAR SBD SCR SDG SEK SGD SHP SLE SOS SRD SSP STN SVC SYP SZL THB
+    TJS TMT TOP TRY TTD TWD TZS UAH USD UYU UZS VED VES WST XCD XCG
+    YER ZAR ZMW ZWG
+    """.split()
+
+
+def _protect_snapshot() -> None:
+    # Decimal block starts from Python 3.12 unicodedata.decimal(c, None) == 0.
+    # Freeze them here so SQLite can detect mixed-script card numbers in
+    # display labels even without Python. Masks still require ASCII.
+    zeros = """
+        30 660 6f0 7c0 966 9e6 a66 ae6 b66 be6 c66 ce6 d66 de6 e50 ed0 f20
+        1040 1090 17e0 1810 1946 19d0 1a80 1a90 1b50 1bb0 1c40 1c50 a620
+        a8d0 a900 a9d0 a9f0 aa50 abf0 ff10 104a0 10d30 11066 110f0 11136
+        111d0 112f0 11450 114d0 11650 116c0 11730 118e0 11950 11c50 11d50
+        11da0 11f50 16a60 16ac0 16b50 1d7ce 1d7d8 1d7e2 1d7ec 1d7f6
+        1e140 1e2f0 1e4f0 1e950 1fbf0
+    """
+    ranges = "".join(
+        f"{chr(i)}-{chr(i + 9)}" for i in (int(z, 16) for z in zeros.split())
+    )
+    digit = f"[{ranges}¹²³⁰⁴-⁹₀-₉①-⑳⓪㉑-㉟㊱-㊿]"
+    currencies = ",".join(f"'{code}'" for code in _CURRENCIES)
+    fields = ",".join(
+        f"('{record}','{key}','{kind}')"
+        for record, spec in _RECORDS.items()
+        for key, kind in (field.split(":") for field in spec.split())
+    )
+    # Compare decoded keys per parent, including escaped spellings. Validate
+    # every child against its parent type, never by matching user-controlled
+    # JSON paths. A fact can be an atom or a flat array of atoms. The only
+    # object-valued atom is Money.
+    _reject(
+        "reports_values",
+        "INSERT ON si_reports",
+        rf"""CASE WHEN typeof(NEW.snapshot_json) = 'text' AND json_valid(NEW.snapshot_json) THEN
+            instr(NEW.snapshot_json, char(0)) OR instr(NEW.snapshot_json, '\u0000')
+            OR EXISTS (SELECT 1 FROM json_tree(NEW.snapshot_json)
+                GROUP BY parent, key HAVING count(*) > 1)
+            OR json_extract(NEW.snapshot_json,'$.confirmed_count') > json_extract(NEW.snapshot_json,'$.active_count')
+            OR EXISTS (SELECT 1 FROM json_each(NEW.snapshot_json,'$.totals') WHERE type = 'object'
+                GROUP BY json_extract(value,'$.currency') HAVING count(*) > 1)
+            OR EXISTS (
+                WITH RECURSIVE fields(record, name, field_type) AS (VALUES {fields}),
+                nodes(kind, t, v) AS (
+                    SELECT 'snapshot', json_type(NEW.snapshot_json), NEW.snapshot_json
+                    UNION ALL
+                    SELECT CASE
+                        WHEN n.kind = 'facts' AND j.key IN ('descriptor','card_number','access_token') THEN NULL
+                        WHEN n.kind = 'facts' AND j.key = 'mask' AND j.type != 'null' THEN 'mask'
+                        WHEN n.kind = 'facts' AND j.type = 'array' THEN '*atom'
+                        WHEN n.kind = 'facts' THEN 'atom'
+                        WHEN n.kind LIKE '*%' THEN substr(n.kind,2)
+                        WHEN j.type = 'null' AND f.field_type LIKE '?%' THEN 'null'
+                        ELSE ltrim(f.field_type, '?') END, j.type, j.value
+                    FROM nodes n
+                    JOIN json_each(CASE WHEN n.t IN ('object','array') THEN n.v ELSE '[]' END) j
+                    LEFT JOIN fields f ON f.record = CASE WHEN n.kind = 'atom' THEN 'money' ELSE n.kind END
+                        AND f.name = j.key
+                )
+                SELECT 1 FROM nodes WHERE
+                    (t = 'integer' AND v NOT BETWEEN -9007199254740991 AND 9007199254740991)
+                    OR CASE WHEN t = 'object' THEN CASE kind
+                        WHEN 'renewal' THEN json_extract(v,'$.amount.cents') <= 0
+                        WHEN 'history' THEN CASE json_extract(v,'$.role')
+                            WHEN 'purchase' THEN json_extract(v,'$.amount.cents') <= 0
+                            WHEN 'refund' THEN json_extract(v,'$.amount.cents') >= 0 END
+                        WHEN 'item' THEN json_extract(v,'$.expected.cents') <= 0
+                            OR json_extract(v,'$.monthly.cents') < 0 OR json_extract(v,'$.annual.cents') < 0
+                            OR json_extract(v,'$.expected.currency') != json_extract(v,'$.monthly.currency')
+                            OR json_extract(v,'$.expected.currency') != json_extract(v,'$.annual.currency')
+                            OR json_extract(v,'$.monthly.currency') != json_extract(v,'$.annual.currency')
+                    END END
+                    OR NOT coalesce(CASE
+                        WHEN kind IS NULL THEN 0
+                        WHEN kind LIKE '*%' THEN t = 'array'
+                        WHEN kind = 'facts' THEN t = 'object'
+                        WHEN kind = 'atom' AND t != 'object' THEN t IN ('null','text','integer','true','false')
+                        WHEN kind = 'null' THEN t = 'null'
+                        WHEN kind = 'bool' THEN t IN ('true','false')
+                        WHEN kind = 'int' THEN t = 'integer'
+                        WHEN kind = 'count' THEN t = 'integer' AND v >= 0
+                        WHEN kind = 'text' THEN t = 'text'
+                        WHEN kind = 'date' THEN t = 'text' AND date(v,'+0 days') = v
+                        WHEN kind = 'mask' THEN t = 'text' AND v GLOB '[0-9][0-9][0-9][0-9]'
+                        WHEN kind = 'label' THEN t = 'text' AND v NOT GLOB '{("*" + digit) * 13}*'
+                        WHEN kind = 'currency' THEN v IN ({currencies})
+                        WHEN kind = 'role' THEN v IN ('purchase','refund')
+                        WHEN kind = 'kind' THEN v IN ('subscription','bill','installment','habitual',
+                            'transfer','card_payment','unclassified')
+                        WHEN kind = 'frequency' THEN v IN ('weekly','biweekly','monthly','quarterly','semiannual','annual')
+                        WHEN kind = 'confidence' THEN v IN ('high','probable','possible')
+                        WHEN kind = 'lifecycle' THEN v IN ('active','late','possibly_canceled','canceled',
+                            'dismissed','unsupported','merged')
+                        WHEN kind = 'state' THEN v IN ('ready','syncing','stale','needs_reconnect',
+                            'consent_expired','provider_degraded','disconnected')
+                        WHEN kind = 'action' THEN v IN ('none','sync','reconnect','renew_consent')
+                        WHEN t = 'object' THEN (SELECT count(*) FROM json_each(v)) =
+                            (SELECT count(*) FROM fields WHERE record = CASE WHEN kind = 'atom' THEN 'money' ELSE kind END)
+                        ELSE 0 END, 0)
+            ) ELSE 1 END""",
+    )
+
+
 def _protect_links() -> None:
     _reject(
         "runs_schedule",
@@ -344,21 +513,7 @@ def _protect_links() -> None:
             WHERE owner_id = NEW.owner_id AND id = NEW.report_id
             AND slot_date = NEW.local_date AND revision = 1)""",
     )
-    # The store validates the full v1 shape before taking the writer. Keep
-    # unsafe numbers and additional top-level fields out even on bulk inserts.
-    _reject(
-        "reports_values",
-        "INSERT ON si_reports",
-        """CASE WHEN json_valid(NEW.snapshot_json) THEN
-              (SELECT count(*) FROM json_each(NEW.snapshot_json)) != 21
-              OR EXISTS (SELECT 1 FROM json_tree(NEW.snapshot_json)
-                 WHERE type = 'real'
-                    OR (type = 'integer' AND atom NOT BETWEEN -9007199254740991 AND 9007199254740991)
-                    OR (key = 'cents' AND path NOT GLOB '*.facts' AND type != 'integer')
-                    OR (path GLOB '$.totals[[]*]' AND key GLOB '*_cents'
-                        AND type NOT IN ('integer','null')))
-            ELSE 1 END""",
-    )
+    _protect_snapshot()
     _reject(
         "reports_slot",
         "INSERT ON si_reports",
@@ -383,6 +538,7 @@ def _protect_links() -> None:
             SELECT 1 FROM si_reports p JOIN si_runs r
               ON r.owner_id = p.owner_id AND r.local_date = p.slot_date
             WHERE p.owner_id = NEW.owner_id AND p.id = NEW.previous_report_id
+            AND p.generated_at <= NEW.generated_at
             AND (p.slot_date < NEW.slot_date OR
                 (NEW.kind = 'manual' AND r.due_at < NEW.generated_at)))""",
     )
@@ -403,8 +559,17 @@ def _protect_links() -> None:
             AND p.kind = 'scheduled' AND p.revision = 1 AND r.due_at = NEW.due_at)""",
     )
 
+    _reject(
+        "outbox_report_replay",
+        "UPDATE OF state ON si_outbox",
+        """NEW.event_id GLOB 'report/*' AND OLD.state NOT IN ('queued','retry','running')
+            AND NEW.state IN ('queued','retry','running')""",
+    )
+
 
 def downgrade() -> None:
+    _retire_report_events()
+    op.execute("DROP TRIGGER si_outbox_report_replay")
     op.execute("DROP TRIGGER si_outbox_report")
     for event in ("INSERT", "UPDATE"):
         op.execute(f"DROP TRIGGER si_report_owner_{event}")
