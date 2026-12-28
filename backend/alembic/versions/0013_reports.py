@@ -7,7 +7,11 @@ Create Date: 2026-12-27 23:11:22.001470
 
 from __future__ import annotations
 
+import re
+from collections import defaultdict
 from collections.abc import Sequence
+from itertools import groupby
+from unicodedata import normalize
 
 import sqlalchemy as sa
 from alembic import op
@@ -274,6 +278,7 @@ def upgrade() -> None:
 
     _protect_history()
     _protect_links()
+    _protect_times()
 
 
 def _reject(name: str, event: str, condition: str) -> None:
@@ -349,17 +354,45 @@ def _protect_history() -> None:
     )
 
 
+def _utc(value: str, suffix: str) -> str:
+    # datetime.isoformat() omits zero microseconds and pads all others to
+    # six digits. Only parse whole seconds to avoid SQLite millisecond rounding.
+    base = f"substr({value},1,19)"
+    tail = f"substr({value},20)"
+    return f"""(typeof({value}) = 'text' AND instr({value}, char(0)) = 0
+        AND substr({value},1,4) BETWEEN '0001' AND '9999'
+        AND strftime('%Y-%m-%dT%H:%M:%S', {base}, '+0 seconds') IS {base}
+        AND ({tail} = '{suffix}' OR
+            ({tail} GLOB '.{"[0-9]" * 6}{suffix}' AND {tail} != '.000000{suffix}')))"""
+
+
+def _protect_times() -> None:
+    # All comparisons in the archive, schedule and run fences use text order.
+    for table, columns in (
+        ("reports", ("generated_at", "knowledge_at")),
+        ("schedules", ("effective_at", "scanned_through", "effective_until")),
+        ("runs", ("due_at", "lease_until", "retry_at")),
+    ):
+        invalid = " OR ".join(
+            f"(NEW.{col} IS NOT NULL AND NOT {_utc('NEW.' + col, '+00:00')})"
+            for col in columns
+        )
+        _reject(f"{table}_time_insert", f"INSERT ON si_{table}", invalid)
+        if table != "reports":
+            _reject(f"{table}_time_update", f"UPDATE ON si_{table}", invalid)
+
+
 # Freeze the v1 wire schema here. A leading ? allows explicit null, * means
 # an array, and only reason facts have arbitrary field names. Keep this
 # independent of future changes to the application dataclasses and of Python
 # SQL functions, which are unavailable to plain SQLite writers.
 _RECORDS = {
     "snapshot": """
-        schema_version:int algorithm_version:text config_version:text as_of:date
-        knowledge_at:text generation:int decision_version:int period:period
+        schema_version:int algorithm_version:label config_version:label as_of:date
+        knowledge_at:utc generation:int decision_version:int period:period
         comparison:period previous_report_id:?text active_count:int confirmed_count:int
         candidate_count:int upcoming_count:int totals:*total renewals:*renewal
-        changes:*change items:*item sources:*source warnings:*text partial:bool
+        changes:*change items:*item sources:*source warnings:*label partial:bool
     """,
     "period": "start:date end_exclusive:date",
     "money": "currency:currency cents:int",
@@ -368,20 +401,20 @@ _RECORDS = {
         monthly_cents:?count annual_cents:?count upcoming_cents:?count
     """,
     "renewal": "stream_id:text date:date amount:money",
-    "change": "kind:text stream_id:text related_id:?text before:atom after:atom",
+    "change": "kind:label stream_id:text related_id:?text before:atom after:atom",
     "item": """
         stream_id:text version:count name:label merchant:?label institution:?label
-        mask:?mask kind:kind frequency:?frequency confidence:confidence decision:text
+        mask:?mask kind:kind frequency:?frequency confidence:confidence decision:label
         lifecycle:lifecycle included:bool last:?charge previous:?charge expected:?money
         next_date:?date monthly:?money annual:?money reasons:*reason history:*history
         duplicate_ids:*text
     """,
     "charge": "date:date amount:money",
     "history": "date:date amount:money role:role institution:?label card:?label mask:?mask",
-    "reason": "code:text facts:facts",
+    "reason": "code:label facts:facts",
     "source": """
-        connection_id:text institution:label cache_as_of:?text state:state action:action
-        warnings:*text earliest_posted_date:?date latest_posted_date:?date
+        connection_id:text institution:label cache_as_of:?utc state:state action:action
+        warnings:*label earliest_posted_date:?date latest_posted_date:?date
     """,
 }
 
@@ -399,22 +432,37 @@ _CURRENCIES = """
     """.split()
 
 
+def _label_class(char: str) -> str:
+    """Reduce NFKC to digits, word boundaries and ignored separators."""
+    folded = normalize("NFKC", char)
+    if len(folded) == 1:
+        return "d" if folded.isdecimal() else "w" if folded.isalnum() else ""
+    # Compatibility characters can expand to multiple digits or include
+    # a letter (e.g. ⑳ -> 20, ㋋ -> 12月, ㎡ -> m2).
+    pattern = "".join("d" if c.isdecimal() else "w" for c in folded if c.isalnum())
+    return re.sub("w+", "w", pattern)
+
+
+def _digit_run() -> str:
+    # Stock SQLite has no Unicode normalization or regex. Compile the Python
+    # 3.12 (Unicode 15) alphanumerics into compact GLOB ranges once at upgrade.
+    ranges: dict[str, str] = defaultdict(str)
+    for kind, chars in groupby(map(chr, range(0x323B0)), _label_class):
+        if kind:
+            group = "".join(chars)
+            ranges[kind] += group if len(group) < 3 else group[0] + "-" + group[-1]
+    return f"""CASE
+        WHEN ch GLOB '[{ranges["d"]}]' THEN digits + 1
+        WHEN ch GLOB '[{ranges["dd"]}]' THEN digits + 2
+        WHEN ch GLOB '[{ranges["ddd"]}]' THEN digits + 3
+        WHEN ch GLOB '[{ranges["wd"]}]' THEN 1
+        WHEN ch GLOB '[{ranges["dw"]}]' THEN CASE WHEN digits >= 12 THEN 13 ELSE 0 END
+        WHEN ch GLOB '[{ranges["ddw"]}]' THEN CASE WHEN digits >= 11 THEN 13 ELSE 0 END
+        WHEN ch GLOB '[{ranges["w"]}]' THEN 0
+        ELSE digits END"""
+
+
 def _protect_snapshot() -> None:
-    # Decimal block starts from Python 3.12 unicodedata.decimal(c, None) == 0.
-    # Freeze them here so SQLite can detect mixed-script card numbers in
-    # display labels even without Python. Masks still require ASCII.
-    zeros = """
-        30 660 6f0 7c0 966 9e6 a66 ae6 b66 be6 c66 ce6 d66 de6 e50 ed0 f20
-        1040 1090 17e0 1810 1946 19d0 1a80 1a90 1b50 1bb0 1c40 1c50 a620
-        a8d0 a900 a9d0 a9f0 aa50 abf0 ff10 104a0 10d30 11066 110f0 11136
-        111d0 112f0 11450 114d0 11650 116c0 11730 118e0 11950 11c50 11d50
-        11da0 11f50 16a60 16ac0 16b50 1d7ce 1d7d8 1d7e2 1d7ec 1d7f6
-        1e140 1e2f0 1e4f0 1e950 1fbf0
-    """
-    ranges = "".join(
-        f"{chr(i)}-{chr(i + 9)}" for i in (int(z, 16) for z in zeros.split())
-    )
-    digit = f"[{ranges}¹²³⁰⁴-⁹₀-₉①-⑳⓪㉑-㉟㊱-㊿]"
     currencies = ",".join(f"'{code}'" for code in _CURRENCIES)
     fields = ",".join(
         f"('{record}','{key}','{kind}')"
@@ -452,6 +500,20 @@ def _protect_snapshot() -> None:
                     JOIN json_each(CASE WHEN n.t IN ('object','array') THEN n.v ELSE '[]' END) j
                     LEFT JOIN fields f ON f.record = CASE WHEN n.kind = 'atom' THEN 'money' ELSE n.kind END
                         AND f.name = j.key
+                ),
+                labels(v) AS (
+                    SELECT v FROM nodes WHERE t = 'text' AND kind IN ('label','atom')
+                    UNION ALL
+                    SELECT j.key FROM nodes n JOIN json_each(
+                        CASE WHEN n.kind = 'facts' AND n.t = 'object' THEN n.v ELSE '{{}}' END
+                    ) j
+                ),
+                runs(v, pos, ch, digits) AS (
+                    -- One character expands to at most three decimal digits.
+                    SELECT v, 1, substr(v,1,1), 0 FROM labels WHERE length(v) >= 5
+                    UNION ALL
+                    SELECT v, pos+1, substr(v,pos+1,1), {_digit_run()}
+                    FROM runs WHERE ch != '' AND digits < 13
                 )
                 SELECT 1 FROM nodes WHERE
                     (t = 'integer' AND v NOT BETWEEN -9007199254740991 AND 9007199254740991)
@@ -475,10 +537,11 @@ def _protect_snapshot() -> None:
                         WHEN kind = 'bool' THEN t IN ('true','false')
                         WHEN kind = 'int' THEN t = 'integer'
                         WHEN kind = 'count' THEN t = 'integer' AND v >= 0
-                        WHEN kind = 'text' THEN t = 'text'
-                        WHEN kind = 'date' THEN t = 'text' AND date(v,'+0 days') = v
+                        WHEN kind IN ('text','label') THEN t = 'text'
+                        WHEN kind = 'utc' THEN t = 'text' AND {_utc("v", "Z")}
+                        WHEN kind = 'date' THEN t = 'text' AND length(v) = 10
+                            AND substr(v,1,4) != '0000' AND date(v,'+0 days') = v
                         WHEN kind = 'mask' THEN t = 'text' AND v GLOB '[0-9][0-9][0-9][0-9]'
-                        WHEN kind = 'label' THEN t = 'text' AND v NOT GLOB '{("*" + digit) * 13}*'
                         WHEN kind = 'currency' THEN v IN ({currencies})
                         WHEN kind = 'role' THEN v IN ('purchase','refund')
                         WHEN kind = 'kind' THEN v IN ('subscription','bill','installment','habitual',
@@ -493,6 +556,7 @@ def _protect_snapshot() -> None:
                         WHEN t = 'object' THEN (SELECT count(*) FROM json_each(v)) =
                             (SELECT count(*) FROM fields WHERE record = CASE WHEN kind = 'atom' THEN 'money' ELSE kind END)
                         ELSE 0 END, 0)
+                UNION ALL SELECT 1 FROM runs WHERE digits >= 13
             ) ELSE 1 END""",
     )
 
@@ -529,7 +593,7 @@ def _protect_links() -> None:
             AND logical_key = NEW.logical_key AND revision = NEW.revision - 1
             AND period_start = NEW.period_start AND period_end = NEW.period_end
             AND comparison_start = NEW.comparison_start AND comparison_end = NEW.comparison_end
-            AND as_of = NEW.as_of)""",
+            AND as_of = NEW.as_of AND generated_at <= NEW.generated_at)""",
     )
     _reject(
         "reports_baseline",

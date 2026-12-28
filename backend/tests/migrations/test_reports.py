@@ -122,7 +122,7 @@ def test_populated_0012_round_trip(tmp_path, monkeypatch):
                     with pytest.raises(sqlite3.OperationalError, match="rowid"):
                         db.execute(f"SELECT rowid FROM {table}")
                 db.execute("""INSERT INTO si_schedules(owner_id,id,version,mode,effective_at,scanned_through)
-                              VALUES ('a','pref',1,'monthly','2026-09-01','2026-09-01')""")
+                              VALUES ('a','pref',1,'monthly','2026-09-01T00:00:00+00:00','2026-09-01T00:00:00+00:00')""")
             assert not db.execute("PRAGMA foreign_key_check").fetchall()
     engine.dispose()
 
@@ -324,6 +324,57 @@ async def test_bulk_baseline_cannot_point_into_the_future(database):
         )
 
 
+async def test_bulk_timestamps_use_utc_wire_formats(database):
+    await setup_owners(database)
+    async with database.session_factory.begin() as session:
+        first = await record_slot(session)
+    await database.dispose()
+    with closing(sqlite3.connect(database.engine.url.database)) as db, db:
+        db.row_factory = sqlite3.Row
+        db.execute("PRAGMA foreign_keys=ON")
+        revision = dict(id=new_id(), revision=2, prior_revision_id=first.id)
+        for stamp in (
+            "2026-09-01 12:01:00+00:00",
+            "2026-09-01T12:01:00Z",
+            "2026-09-01T12:01:00+01:00",
+            "2026-09-01T12:01:00.000000+00:00",
+            "2026-09-01T12:01:00.1+00:00",
+            "2026-09-01T24:00:00+00:00",
+            "2026-09-31T12:00:00+00:00",
+        ):
+            with pytest.raises(sqlite3.IntegrityError, match="si_reports_time_insert"):
+                clone(db, "si_reports", first.id, **revision, generated_at=stamp)
+        with pytest.raises(sqlite3.IntegrityError, match="si_reports_time_insert"):
+            clone(
+                db,
+                "si_reports",
+                first.id,
+                **revision,
+                knowledge_at="2026-09-01 12:00:00+00:00",
+            )
+        with pytest.raises(sqlite3.IntegrityError, match="si_schedules_time_update"):
+            db.execute("UPDATE si_schedules SET effective_until='2026-09-02'")
+        with pytest.raises(sqlite3.IntegrityError, match="si_runs_time_insert"):
+            db.execute("""INSERT INTO si_runs(owner_id,id,schedule_version,local_date,due_at)
+                          VALUES ('a','bad',1,'2026-09-15','2026-09-15 12:00:00+00:00')""")
+        clone(
+            db,
+            "si_reports",
+            first.id,
+            **revision,
+            generated_at=DUE.replace(microsecond=1).isoformat(),
+        )
+        with pytest.raises(sqlite3.IntegrityError, match="si_reports_prior"):
+            clone(
+                db,
+                "si_reports",
+                first.id,
+                id=new_id(),
+                revision=3,
+                prior_revision_id=revision["id"],
+            )
+
+
 async def test_bulk_snapshot_structure_and_privacy(database, snapshot_fixture):  # noqa: F811
     await setup_owners(database)
     async with database.session_factory.begin() as session:
@@ -386,6 +437,12 @@ async def test_bulk_snapshot_structure_and_privacy(database, snapshot_fixture): 
             bad = encoded.replace(before, after, 1)
             assert bad != encoded
             reject(bad)
+
+        def reject_payload(invalid):
+            reject(json.dumps(invalid))
+            with pytest.raises(ValueError):
+                Prepared("a", invalid, (0, 0), DUE)
+
         for patch in (
             {"mask": "0000000000000000", "expected": 23, "descriptor": "synthetic"},
             item | {"descriptor": "synthetic"},
@@ -406,10 +463,32 @@ async def test_bulk_snapshot_structure_and_privacy(database, snapshot_fixture): 
             item
             | {"reasons": [{"code": "test", "facts": {"x": [{"descriptor": "raw"}]}}]},
         ):
-            invalid = payload | {"items": [patch]}
-            reject(json.dumps(invalid))
-            with pytest.raises(ValueError):
-                Prepared("a", invalid, (0, 0), DUE)
+            reject_payload(payload | {"items": [patch]})
+        change = payload["changes"][0] | {"kind": "card_change"}
+        for digits in (
+            "0000 0000 0000 0000",
+            "１１１１_٢٢٢٢\u200b3333·⁴",
+            "①②③④⑤⑥⑦⑧⑨⑩⑪",
+        ):
+            for key in ("before", "after"):
+                reject_payload(payload | {"changes": [change | {key: digits}]})
+            reject_payload(payload | {"warnings": [digits]})
+            for facts in (
+                {"before": digits},
+                {"values": [False, digits]},
+                {digits: "label"},
+            ):
+                reason = {"code": "test", "facts": facts}
+                reject_payload(payload | {"items": [item | {"reasons": [reason]}]})
+        for stamp in (
+            "invalid-clock-value",
+            "2026-02-29T00:00:00Z",
+            "2026-09-01T12:00:00+00:00",
+            "2026-09-01T12:00:00.010Z",
+            "2026-09-01T24:00:00Z",
+        ):
+            source = payload["sources"][0] | {"cache_as_of": stamp}
+            reject_payload(payload | {"sources": [source]})
         assert Prepared("a", payload, (0, 0), DUE).data.to_json_dict() == payload
         insert(encoded)
         assert (

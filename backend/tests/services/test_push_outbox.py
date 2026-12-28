@@ -25,8 +25,8 @@ from app.push.outbox import (
     enqueue,
 )
 from app.reporting.models import Report, Run
-from tests.services.test_push_devices import registration, setup_owners
-from tests.services.test_report_store import DUE as NOW, record_slot
+from tests.services.test_push_devices import NOW, registration, setup_owners
+from tests.services.test_report_store import DUE, record_slot
 
 
 @pytest.fixture
@@ -53,6 +53,15 @@ async def queue(session, device, now=NOW, event=None):
     )
 
 
+async def test_default_test_event_is_ready_on_worker_clock(database, devices):
+    async with database.session_factory.begin() as session:
+        row_id = await queue(session, devices[0])
+        row = await session.get(Outbox, ("a", row_id))
+        assert NOW.hour == 0
+        assert row.due_at == row.next_at == NOW
+        assert row.expires_at == NOW + TEST_TTL
+
+
 async def test_atomic_rollback_and_report_fanout(database, devices):
     first, second, foreign = devices
     async with database.session() as session:
@@ -60,7 +69,7 @@ async def test_atomic_rollback_and_report_fanout(database, devices):
         device = await session.get(Device, ("a", first.id))
         device.label = "Uncommitted"
         event = "report/" + (await record_slot(session)).id
-        await enqueue(session, "a", event, first.id, 1, NOW, NOW + REPORT_TTL)
+        await enqueue(session, "a", event, first.id, 1, DUE, DUE + REPORT_TTL)
         await session.rollback()
     async with database.session_factory.begin() as session:
         assert (await session.get(Device, ("a", first.id))).label == "Phone"
@@ -69,17 +78,17 @@ async def test_atomic_rollback_and_report_fanout(database, devices):
         assert await session.scalar(select(func.count()).select_from(Run)) == 0
         event = "report/" + (await record_slot(session)).id
         for d in (first, second):
-            row_id = await enqueue(session, "a", event, d.id, 1, NOW, NOW + REPORT_TTL)
+            row_id = await enqueue(session, "a", event, d.id, 1, DUE, DUE + REPORT_TTL)
             assert row_id == await enqueue(
-                session, "a", event, d.id, 2, NOW, NOW + REPORT_TTL
+                session, "a", event, d.id, 2, DUE, DUE + REPORT_TTL
             )
             row = await session.get(Outbox, ("a", row_id))
-            assert row.state == "queued" and row.attempts == 0 and row.next_at == NOW
+            assert row.state == "queued" and row.attempts == 0 and row.next_at == DUE
             assert row.device_version == 1
         assert await session.scalar(select(func.count()).select_from(Outbox)) == 2
         for key, version, at in (
-            (foreign.id, 1, NOW),
-            (first.id, 2, NOW),
+            (foreign.id, 1, DUE),
+            (first.id, 2, DUE),
             (first.id, 1, NOW - timedelta(seconds=1)),
         ):
             with pytest.raises(IneligibleDevice):
@@ -192,19 +201,19 @@ async def test_device_change_fences_claims_but_keeps_inflight_marker(
     reg = registration(monkeypatch)
     replacement = registration(monkeypatch, "replacement")
     async with database.session_factory.begin() as session:
-        device = await register(session, "a", reg, keys, NOW.replace(month=8))
+        device = await register(session, "a", reg, keys, DUE.replace(month=8))
 
     # The caller samples time before acquiring the writer. A worker commits
     # claims on both sides of that timestamp before the device change runs.
-    requested = NOW + timedelta(seconds=2)
+    requested = DUE + timedelta(seconds=2)
     async with database.session_factory.begin() as session:
         for seconds, sending, due in (
-            (1, False, NOW.replace(month=8)),
-            (3, False, NOW.replace(month=8, day=15)),
-            (4, True, NOW),
+            (1, False, DUE.replace(month=8)),
+            (3, False, DUE.replace(month=8, day=15)),
+            (4, True, DUE),
         ):
             report = await record_slot(session, due)
-            started = NOW + timedelta(seconds=seconds)
+            started = DUE + timedelta(seconds=seconds)
             row_id = await enqueue(
                 session, "a", "report/" + report.id, device.id, 1, due, due + REPORT_TTL
             )
