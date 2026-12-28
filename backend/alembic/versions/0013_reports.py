@@ -464,6 +464,11 @@ def _digit_run() -> str:
 
 def _protect_snapshot() -> None:
     currencies = ",".join(f"'{code}'" for code in _CURRENCIES)
+    # Match Python str.strip() for v1 versions. SQLite trim defaults to ASCII space.
+    whitespace = (
+        "char(9,10,11,12,13,28,29,30,31,32,133,160,5760,8192,8193,8194,8195,"
+        "8196,8197,8198,8199,8200,8201,8202,8232,8233,8239,8287,12288)"
+    )
     fields = ",".join(
         f"('{record}','{key}','{kind}')"
         for record, spec in _RECORDS.items()
@@ -473,11 +478,16 @@ def _protect_snapshot() -> None:
     # every child against its parent type, never by matching user-controlled
     # JSON paths. A fact can be an atom or a flat array of atoms. The only
     # object-valued atom is Money.
+    # Strip escaped backslash pairs before looking for a NUL escape. Some
+    # SQLite versions truncate decoded JSON strings at NUL, including keys.
     _reject(
         "reports_values",
         "INSERT ON si_reports",
         rf"""CASE WHEN typeof(NEW.snapshot_json) = 'text' AND json_valid(NEW.snapshot_json) THEN
-            instr(NEW.snapshot_json, char(0)) OR instr(NEW.snapshot_json, '\u0000')
+            instr(NEW.snapshot_json, char(0))
+            OR instr(replace(NEW.snapshot_json, '\\', ''), '\u0000')
+            OR trim(NEW.algorithm_version, {whitespace}) = ''
+            OR trim(NEW.config_version, {whitespace}) = ''
             OR EXISTS (SELECT 1 FROM json_tree(NEW.snapshot_json)
                 GROUP BY parent, key HAVING count(*) > 1)
             OR json_extract(NEW.snapshot_json,'$.confirmed_count') > json_extract(NEW.snapshot_json,'$.active_count')

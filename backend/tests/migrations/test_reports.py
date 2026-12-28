@@ -489,6 +489,24 @@ async def test_bulk_snapshot_structure_and_privacy(database, snapshot_fixture): 
         ):
             source = payload["sources"][0] | {"cache_as_of": stamp}
             reject_payload(payload | {"sources": [source]})
+
+        # JSON encodes each literal backslash as a pair, then adds one more
+        # backslash for an actual NUL. Exercise odd runs of one, three and five.
+        reject(encoded + "\0")
+        for prefix in ("", "\\", "\\\\"):
+            value = "Plan " + prefix + "\0tail"
+            reject_payload(payload | {"changes": [change | {"before": value}]})
+            reject_payload(payload | {"items": [item | {"stream_id": value}]})
+            for facts in ({value: "label"}, {"label": value}):
+                reason = {"code": "test", "facts": facts}
+                reject_payload(payload | {"items": [item | {"reasons": [reason]}]})
+
+        # These printable spellings encode as even runs of two, four and six.
+        literals = ["Plan " + "\\" * count + "u0000" for count in (1, 2, 3)]
+        reason = {"code": "test", "facts": {value: value for value in literals}}
+        payload["items"] = [item | {"reasons": [*item["reasons"], reason]}]
+        payload["changes"] = [change | {"before": value} for value in literals]
+        encoded = json.dumps(payload)
         assert Prepared("a", payload, (0, 0), DUE).data.to_json_dict() == payload
         insert(encoded)
         assert (
@@ -496,6 +514,47 @@ async def test_bulk_snapshot_structure_and_privacy(database, snapshot_fixture): 
                 "SELECT snapshot_json FROM si_reports WHERE revision=2"
             ).fetchone()[0]
             == encoded
+        )
+
+
+async def test_bulk_versions_match_prepared_nonblank_rule(database):
+    await setup_owners(database)
+    async with database.session_factory.begin() as session:
+        first = await record_slot(session)
+    await database.dispose()
+    with closing(sqlite3.connect(database.engine.url.database)) as db, db:
+        db.row_factory = sqlite3.Row
+        db.execute("PRAGMA foreign_keys=ON")
+
+        def insert(versions):
+            clone(
+                db,
+                "si_reports",
+                first.id,
+                id=new_id(),
+                revision=2,
+                prior_revision_id=first.id,
+                snapshot_json=json.dumps(first.snapshot | versions),
+                **versions,
+            )
+
+        for field in ("algorithm_version", "config_version"):
+            for blank in ("", "   ", "\t\r\n", "\x1c\u00a0\u2003\u3000"):
+                versions = {field: blank}
+                with pytest.raises(ValueError):
+                    Prepared("a", first.snapshot | versions, (0, 0), DUE)
+                with pytest.raises(sqlite3.IntegrityError):
+                    insert(versions)
+
+        versions = {"algorithm_version": " \tv3\u2003 ", "config_version": "v4"}
+        prepared = Prepared("a", first.snapshot | versions, (0, 0), DUE)
+        insert(versions)
+        row = db.execute(
+            "SELECT algorithm_version, config_version FROM si_reports WHERE revision=2"
+        ).fetchone()
+        assert tuple(row) == (
+            prepared.data.algorithm_version,
+            prepared.data.config_version,
         )
 
 
