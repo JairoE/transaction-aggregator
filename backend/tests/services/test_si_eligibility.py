@@ -269,3 +269,80 @@ def test_only_explicit_links_survive_change_in_spend_kind(before, after):
     assert replacement_pairs([old], [new]) == ()
     assert replacement_pairs([old], [replace(new, predecessor_id="a")]) == (("a", "b"),)
     assert replacement_pairs([old], [replace(new, id="a")]) == (("a", "a"),)
+
+
+@pytest.mark.parametrize("merchant", ["Studio", "PayPal"])
+@pytest.mark.parametrize("marker", ["Plan", "Tier", "Package"])
+def test_correction_accepts_format_changes_but_never_another_marked_id(
+    merchant, marker
+):
+    prefix = "PAYPAL*" if merchant == "PayPal" else ""
+    label = f"{prefix}Studio {marker}"
+    old = replace(ROW, merchant=merchant, descriptor=f"{label}: #12344")
+    same = replace(old, id="b", descriptor=f"{label} / 12344")
+    other = replace(same, descriptor=f"{label} / 12345")
+    assert replacement_pairs([old], [same]) == (("a", "b"),)
+    assert replacement_pairs([old], [other]) == ()
+    assert replacement_pairs([other], [old]) == ()
+
+
+def test_anonymous_processor_cannot_transfer_a_decision_by_shared_entity():
+    empty = replace(ROW, merchant="Online Payment", descriptor="PAYPAL *")
+    specific = replace(ROW, id="b", merchant="Studio", descriptor="PAYPAL *")
+    assert replacement_pairs([empty], [specific]) == ()
+    assert (
+        replacement_pairs([specific], [replace(specific, id="c", merchant="Books")])
+        == ()
+    )
+
+
+@pytest.mark.parametrize(
+    ("descriptor", "kind"),
+    [
+        ("CREDIT CARD PAYMENT TO ISSUER", "card_payment"),
+        ("Card PMT - from checking", "card_payment"),
+        ("Credit card payment via ACH", "card_payment"),
+        ("CARD PMT ENDING IN 4321", "card_payment"),
+        ("CREDIT CARD PAYMENT RECEIVED FROM CHECKING", "card_payment"),
+        ("ACH CREDIT CARD PMT ISSUER", "card_payment"),
+        ("CARD PMT BANK OF SPRINGFIELD", "card_payment"),
+        ("ACH TRANSFER SAVINGS", "transfer"),
+        ("WIRE TRANSFER TO CHECKING", "transfer"),
+        ("TRANSFER FROM SAVINGS", "transfer"),
+    ],
+)
+def test_instruction_alone_prevents_spend_and_fuzzy_purchase_links(descriptor, kind):
+    payment = replace(ROW, id="b", merchant=None, descriptor=descriptor)
+    result = eligible([payment], DAY)
+    assert result.non_spend == (payment,)
+    assert result.excluded == (Excluded("b", kind),)
+    assert not result.purchases
+    assert replacement_pairs([ROW], [payment]) == ()
+    assert replacement_pairs([payment], [ROW]) == ()
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "Credit Card Payment Tools",
+        "ACH Credit Card Payment Services Monthly Plan 2",
+        "Transfer Learning Studio Plan 3",
+    ],
+)
+def test_named_service_is_not_an_instruction_without_a_category(name):
+    row = replace(ROW, merchant=name, descriptor=name)
+    assert eligible([row], DAY).purchases == (row,)
+
+
+@pytest.mark.parametrize(
+    ("merchant", "prefix"),
+    [
+        ("Studio Plan #12344", "Studio Plan"),
+        ("Studio Tier 2", "Studio Package"),
+        ("Studio", "Studio Tier 2 Plan"),
+    ],
+)
+def test_first_marked_number_cannot_hide_a_different_plan(merchant, prefix):
+    old = replace(ROW, merchant=merchant, descriptor=f"{prefix}: #12344")
+    new = replace(old, id="b", descriptor=f"{prefix} / 12345")
+    assert replacement_pairs([old], [new]) == ()

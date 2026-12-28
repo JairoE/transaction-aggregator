@@ -111,3 +111,55 @@ def test_explicit_processor_payee_survives_unrecognized_merchant_aliases():
         alias.key
         != identify(replace(row, merchant="Mobile Wallet", descriptor="SQ*News")).key
     )
+
+
+@pytest.mark.parametrize(
+    ("marker", "separator"),
+    [
+        ("Plan", ": #"),
+        ("Plan", " / "),
+        ("Tier", " — / "),
+        ("Package", " :\t#"),
+        ("Package", "＿／"),
+        ("Tier", ""),
+    ],
+)
+def test_marked_number_is_canonical_before_removing_volatile_suffixes(
+    marker, separator
+):
+    raw = f"Studio {marker}{separator}12345"
+    expected = f"studio {marker.lower()} 12345"
+    assert normalize(raw) == normalize(f"{raw} ORDER A123") == expected
+    direct = identify(replace(ROW, merchant=raw))
+    processor = identify(replace(ROW, descriptor=f"SQ * {raw} / 5678"))
+    assert direct.plan == processor.plan == f"{marker.lower()} 12345"
+    assert direct.key == processor.key
+    assert normalize("Studio #12345") == normalize("Studio / 12345") == "studio"
+
+
+@pytest.mark.parametrize("entity", [None, "shared"])
+@pytest.mark.parametrize(
+    ("merchant", "descriptor"),
+    [
+        ("Online Payment", "PAYPAL *"),
+        ("Recurring Payment", "SQ* 123456"),
+        ("Online Purchase", "Stripe"),
+        ("PayPal Holdings, Inc.", "Payment"),
+        (None, "SQ *"),
+    ],
+)
+def test_processor_without_any_specific_name_is_anonymous(entity, merchant, descriptor):
+    row = replace(ROW, merchant_id=entity, merchant=merchant, descriptor=descriptor)
+    assert identify(row) is None
+
+
+def test_processor_uses_independently_specific_name_on_either_side():
+    row = replace(ROW, merchant_id="shared", merchant="Studio", descriptor="SQ*")
+    expected = identify(replace(row, merchant="Square", descriptor="SQ*Studio"))
+    assert identify(row) == expected
+    assert identify(replace(row, descriptor="SQ * Online Payment")) == expected
+    assert (
+        identify(replace(row, merchant="Online Payment", descriptor="SQ*Studio"))
+        == expected
+    )
+    assert identify(replace(row, merchant="Books")).key != expected.key

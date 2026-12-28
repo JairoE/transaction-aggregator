@@ -56,19 +56,17 @@ def non_spend_kind(row: Evidence) -> StreamKind | None:
     if (
         re.search(r"\bcard payments?$", category)
         or re.search(r"\bpayment thank you\b", descriptor)
-        or re.search(r"\bach (?:credit )?card (?:payment|pmt)\b", descriptor)
-        or re.search(r"\bcard (?:payment|pmt)(?: online)?(?: \d+)?$", descriptor)
-        or (
-            category == "loan payments"
-            and re.search(
-                r"\bcard (?:payment|pmt) (?:to|from|via|received|ending|bank)\b",
-                descriptor,
-            )
+        or re.search(
+            r"\bcard (?:payment|pmt)(?: (?:online|received))?"
+            r"(?: (?:to|from|via|bank of) .+| (?:bank|issuer|ending(?: in)?)(?: \d+)?| \d+)?$",
+            descriptor,
         )
     ):
         return StreamKind.CARD_PAYMENT
-    if category.startswith("transfer") or re.match(
-        r"^(?:(?:ach|bank|wire) )?transfer(?: |$)", descriptor
+    if category.startswith("transfer") or re.fullmatch(
+        r"(?:(?:ach|bank|wire|online) )?transfer"
+        r"(?: (?:to|from|via|in|out|checking|savings)\b.*| \d+)?",
+        descriptor,
     ):
         return StreamKind.TRANSFER
     return None

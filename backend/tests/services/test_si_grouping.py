@@ -462,3 +462,32 @@ def test_same_day_duplicate_tolerance_does_not_depend_on_source_ids(a, b):
     assert result.disputed_ids == ("a", "b")
     assert all("possible_duplicate" in codes(c) for c in result.groups)
     assert not group([first, replace(second, amount_cents=2106)], END).disputed_ids
+
+
+@pytest.mark.parametrize("prefix", ["", "PAYPAL*"])
+def test_equivalent_marked_plans_group_separately_under_a_shared_entity(prefix):
+    rows = [
+        charge(
+            str(month),
+            month,
+            merchant="PayPal" if prefix else "Studio",
+            descriptor=f"{prefix}Studio Plan{separator}{number}",
+        )
+        for month, (separator, number) in enumerate(
+            [(": #", 12344), (" / ", 12345), (" / ", 12344), (": #", 12345)], 1
+        )
+    ]
+    result = group(rows, END)
+    assert tracks(result) == {("1", "3"), ("2", "4")}
+    assert result == group(rows[::-1] + rows[:2], END)
+
+
+def test_processor_without_descriptor_payee_needs_a_specific_merchant():
+    rows = [
+        charge("anonymous", merchant="Online Payment", descriptor="PAYPAL *"),
+        charge("music", 2, merchant="Music", descriptor="PAYPAL *"),
+        charge("books", 3, merchant="Books", descriptor="PAYPAL *"),
+    ]
+    result = group(rows, END)
+    assert tracks(result) == {("music",), ("books",)}
+    assert result.excluded == (Excluded("anonymous", "unspecific_merchant"),)

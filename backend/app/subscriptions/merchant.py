@@ -12,7 +12,7 @@ from app.reporting.domain import Evidence
 _SUFFIX = re.compile(
     r"(?:\s+(?:pos|terminal|term|order|ord|txn|transaction|ref)"
     r"(?:\s+(?:id|no|number))?\s*[:#-]?\s*(?=[\w-]*\d)[\w-]+"
-    r"|\s*/\s*\d{4,}|(?<!plan)(?<!tier)(?<!package)\s+#\d{5,})\s*$"
+    r"|\s*/\s*\d{4,}|\s+#\d{5,})\s*$"
 )
 _PROCESSOR = re.compile(
     r"^(?:pay\s*pal|pp|stripe|sq|square|tst|toast|shopify|shop pay|"
@@ -22,24 +22,34 @@ _PROCESSOR = re.compile(
     r"(?:,?\s+(?:inc|incorporated|corp|corporation|llc|ltd|limited)\.?)?"
     r"(?:\s*[*:/#-]+\s*|$)"
 )
-_PLAN = re.compile(r"\b(?:plan|tier|package)\s*\d+\b")
+_PLAN = re.compile(r"(?:\b|(?<=_))(plan|tier|package)[\W_]*(\d+)(?=\b|_)")
+_PLACEHOLDER = re.compile(
+    r"(?:(?:online|recurring|automatic|mobile|card|credit|debit) )*"
+    r"(?:payment|purchase|pmt|transaction)(?: \d+)?|mobile wallet"
+)
 
 
-def _fold(value: str | None) -> str:
-    return " ".join(unicodedata.normalize("NFKC", value or "").casefold().split())
+def _clean(value: str | None) -> str:
+    text = " ".join(unicodedata.normalize("NFKC", value or "").casefold().split())
+    # Canonicalize marked numbers first. A slash or hash may introduce either
+    # a plan number or an unrelated order reference.
+    return _SUFFIX.sub("", _PLAN.sub(r"\1 \2", text))
 
 
-def normalize(value: str | None) -> str:
+def _words(text: str) -> str:
     """Preserve letters, marks and numbers, including non-Latin service names."""
-    text = _SUFFIX.sub("", _fold(value))
     words = "".join(c if unicodedata.category(c)[0] in "LMN" else " " for c in text)
     return " ".join(words.split())
 
 
+def normalize(value: str | None) -> str:
+    return _words(_clean(value))
+
+
 def _payee(value: str | None) -> tuple[bool, str]:
-    text = _SUFFIX.sub("", _fold(value))
+    text = _clean(value)
     prefix = _PROCESSOR.match(text)
-    name = normalize(text[prefix.end() :] if prefix else text)
+    name = _words(text[prefix.end() :] if prefix else text)
     if not any(c.isalpha() for c in name):
         name = ""
     return bool(prefix), name
@@ -69,6 +79,14 @@ def identify(row: Evidence) -> Merchant | None:
     """Return None for an anonymous processor, even when it has an entity ID."""
     merchant_processor, merchant = _payee(row.merchant)
     descriptor_processor, descriptor = _payee(row.descriptor)
+    processor = merchant_processor or descriptor_processor
+    if processor:
+        # Either field can supply the payee, even when the other is only a
+        # processor prefix. Generic transaction labels supply no identity.
+        if _PLACEHOLDER.fullmatch(merchant):
+            merchant = ""
+        if _PLACEHOLDER.fullmatch(descriptor):
+            descriptor = ""
     if merchant_processor and descriptor_processor and merchant and descriptor:
         if merchant != descriptor:
             return None  # conflicting explicit submerchants
@@ -78,8 +96,8 @@ def identify(row: Evidence) -> Merchant | None:
     explicit_payee = descriptor if descriptor_processor else ""
     name = explicit_payee or merchant or descriptor
     submerchant = ""
-    if merchant_processor or explicit_payee:
-        if name in {"", "payment", "purchase", "online payment", "recurring payment"}:
+    if processor:
+        if not name:
             return None
         submerchant = name
         basis = "processor_payee"
@@ -89,5 +107,6 @@ def identify(row: Evidence) -> Merchant | None:
         basis = "merchant" if merchant else "descriptor"
     else:
         return None
-    plan = _PLAN.search(merchant) or _PLAN.search(descriptor)
-    return Merchant(entity, name, submerchant, plan[0] if plan else "", basis)
+    # A shared tier or an echoed plan must not mask a second, distinct ID.
+    plans = {m[0] for text in (merchant, descriptor) for m in _PLAN.finditer(text)}
+    return Merchant(entity, name, submerchant, " ".join(sorted(plans)), basis)
