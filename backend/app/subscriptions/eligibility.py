@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING
 from app.reporting.domain import CurrencySource, Evidence, StreamKind
 from app.reporting.money import is_supported_currency
 
-from .merchant import identify, normalize
+from .merchant import identify, normalize, without_bank_metadata
 
 if TYPE_CHECKING:
     from .store import EvidenceRow
@@ -50,7 +50,7 @@ def currency_bucket(row: Evidence) -> str | None:
 def non_spend_kind(row: Evidence) -> StreamKind | None:
     """Separate non-spend tracks even when a merchant also has real purchases."""
     category = normalize(row.category)
-    descriptor = normalize(row.descriptor)
+    descriptor = without_bank_metadata(normalize(row.descriptor))
     # Plaid's primary "Loan Payments" also covers installments. Look for
     # the actual payment instruction, not a service with "card payment" in its name.
     if (

@@ -10,7 +10,7 @@ from collections import defaultdict
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import date
-from itertools import pairwise
+from itertools import chain, pairwise
 from statistics import median_low
 
 from app.reporting.domain import Evidence, Reason
@@ -18,7 +18,7 @@ from app.reporting.domain import Evidence, Reason
 from .eligibility import Excluded, currency_bucket, eligible, non_spend_kind
 from .merchant import Merchant, identify
 
-GROUPING_VERSION = "5"
+GROUPING_VERSION = "6"
 
 
 @dataclass(frozen=True, slots=True)
@@ -227,59 +227,84 @@ def _card_tracks(rows: list[Evidence]) -> list[list[Evidence]]:
     return ordered
 
 
-def _duplicates(
-    tracks: list[list[Evidence]],
-) -> tuple[dict[int, set[int]], set[str]]:
-    """Collect both sides of a possible same-slot payment, without choosing a winner."""
-    peers = defaultdict(set)
-    disputed = set()
+def _nearby_pairs(
+    tracks: list[list[Evidence]], partitions: list[str], names: dict[str, Merchant]
+):
+    """Compare within exact partitions, plus labeled vs unlabeled postings."""
     indexed = sorted(
         ((i, row) for i, track in enumerate(tracks) for row in track),
         key=lambda pair: (pair[1].posted_date, pair[1].id),
     )
+    # A processor entity alone cannot establish that two payees are related.
+    processor = any(names[row.id].submerchant for _, row in indexed)
+    exact = defaultdict(list)
+    by_label = defaultdict(list)
+    for j, second in indexed:
+        merchant = names[second.id]
+        labeled = bool(merchant.plan)
+        service = merchant.service if processor else ""
+        day = second.posted_date.toordinal()
+        for delta in range(8):
+            same = exact.get((day - delta, partitions[j]), ())
+            other = by_label.get((day - delta, not labeled, service), ())
+            for i, first in chain(same, other):
+                yield i, first, j, second, delta
+        exact[day, partitions[j]].append((j, second))
+        by_label[day, labeled, service].append((j, second))
+
+
+def _duplicates(
+    tracks: list[list[Evidence]], partitions: list[str], names: dict[str, Merchant]
+) -> tuple[dict[int, set[int]], set[str]]:
+    """Collect both sides of a possible same-slot payment, without choosing a winner."""
+    peers = defaultdict(set)
+    disputed = set()
     drift = [_drift(_typical_gap(track) or 30) for track in tracks]
-    for position, (i, first) in enumerate(indexed):
-        for other in range(position + 1, len(indexed)):
-            j, second = indexed[other]
-            delta = _gap(first, second)
-            if delta > 7:
-                break
-            if first.card_id == second.card_id:
-                if delta or first.amount_cents != second.amount_cents:
-                    continue
-            else:
-                # Same-day postings have no established order. Consider either
-                # direction before ruling out a possible duplicate.
-                a, b = first.amount_cents, second.amount_cents
-                if delta > max(drift[i], drift[j]) or not (
-                    compatible_price(a, b) or (delta == 0 and compatible_price(b, a))
-                ):
-                    continue
-            disputed.update((first.id, second.id))
-            if i != j:
-                peers[i].add(j)
-                peers[j].add(i)
+    for i, first, j, second, delta in _nearby_pairs(tracks, partitions, names):
+        if first.card_id == second.card_id:
+            if delta or first.amount_cents != second.amount_cents:
+                continue
+        else:
+            # Same-day postings have no established order.
+            a, b = first.amount_cents, second.amount_cents
+            if delta > max(drift[i], drift[j]) or not (
+                compatible_price(a, b) or (delta == 0 and compatible_price(b, a))
+            ):
+                continue
+        disputed.update((first.id, second.id))
+        if i != j:
+            peers[i].add(j)
+            peers[j].add(i)
     return peers, disputed
 
 
 def _candidates(
-    rows: list[Evidence], common: list[Reason]
+    rows: list[Evidence], names: dict[str, Merchant], common: list[Reason]
 ) -> tuple[list[Candidate], set[str]]:
-    # Partition overlapping cards first. Otherwise jitter can swap the
-    # apparent order of duplicate postings, creating two false migrations.
     tracks = []
     splits = []
-    for card_track in _card_tracks(rows):
-        parts, split = _tracks(card_track)
-        tracks.extend(parts)
-        splits.extend([split] * len(parts))
-    peers, disputed = _duplicates(tracks)
+    partitions = []
+    # Only duplicate review can compare plans. Resolve processor aliases
+    # and card changes independently inside each exact plan.
+    plans = defaultdict(list)
+    for row in rows:
+        plans[names[row.id].plan].append(row)
+    for plan in plans.values():
+        for payee in _payee_tracks(plan, names):
+            for card_track in _card_tracks(payee):
+                parts, split = _tracks(card_track)
+                tracks.extend(parts)
+                splits.extend([split] * len(parts))
+                partitions.extend([payee[0].id] * len(parts))
+    peers, disputed = _duplicates(tracks, partitions, names)
     # The first stable source ID is unique across the partition and carries
     # no raw provider text. A different cutoff can change this grouping hint.
     keys = [track[0].id for track in tracks]
     candidates = []
     for i, track in enumerate(tracks):
-        reasons = [*common, Reason("observations", (("count", len(track)),))]
+        reasons = [Reason(code) for code in sorted({names[r.id].basis for r in track})]
+        reasons.extend(common)
+        reasons.append(Reason("observations", (("count", len(track)),)))
         if splits[i] == "concurrent_amounts" and len(track) == 1:
             reasons.append(Reason("unmatched_amount"))
         elif splits[i] == "concurrent_phases" and len(track) == 1:
@@ -356,24 +381,21 @@ def group(rows: Sequence[Evidence], as_of: date) -> Grouping:
         ambiguous = not entity and len(options) > 1
         if not entity and len(options) == 1:
             entity = next(iter(options))
-        key = entity, "" if entity else merchant.name, merchant.plan
+        key = entity, "" if entity else merchant.service
         buckets[bucket, key, kind, ambiguous].append(row)
 
     groups = []
     for (bucket, _, kind, ambiguous), entries in buckets.items():
-        for purchases in _payee_tracks(entries, names):
-            reasons = [
-                Reason(code) for code in sorted({names[r.id].basis for r in purchases})
-            ]
-            if ambiguous:
-                reasons.append(Reason("ambiguous_merchant"))
-            if kind:
-                reasons.append(Reason(kind.value))
-            if bucket == "legacy_unknown":
-                reasons.append(Reason("legacy_unknown"))
-            candidates, conflicts = _candidates(purchases, reasons)
-            groups.extend(candidates)
-            disputed.update(conflicts)
+        reasons = []
+        if ambiguous:
+            reasons.append(Reason("ambiguous_merchant"))
+        if kind:
+            reasons.append(Reason(kind.value))
+        if bucket == "legacy_unknown":
+            reasons.append(Reason("legacy_unknown"))
+        candidates, conflicts = _candidates(entries, names, reasons)
+        groups.extend(candidates)
+        disputed.update(conflicts)
 
     return Grouping(
         tuple(sorted(groups, key=lambda g: g.key)),

@@ -491,3 +491,68 @@ def test_processor_without_descriptor_payee_needs_a_specific_merchant():
     result = group(rows, END)
     assert tracks(result) == {("music",), ("books",)}
     assert result.excluded == (Excluded("anonymous", "unspecific_merchant"),)
+
+
+@pytest.mark.parametrize("prefix", ["", "PAYPAL*"])
+@pytest.mark.parametrize("entity", ["entity", None])
+def test_missing_plan_disputes_only_matching_slots_without_merging(prefix, entity):
+    rows = [
+        charge(
+            f"{card}{m}",
+            month=m,
+            day=day,
+            card=card,
+            merchant_id=entity,
+            merchant="PayPal" if prefix else "Studio",
+            descriptor=f"{prefix}Studio{plan}",
+        )
+        for m in range(1, 4)
+        for card, plan, day in (
+            ("A", " Plan ID 1", 1),
+            ("B", "", (1, 4, 6)[m - 1]),
+            ("C", " Plan 2", 1),
+        )
+    ]
+    explicit = group([r for r in rows if r.card_id != "B"], END)
+    assert not explicit.disputed_ids
+    result = group(rows, END)
+    assert tracks(result) == {tuple(f"{c}{m}" for m in range(1, 4)) for c in "ABC"}
+    assert result.disputed_ids == ("A1", "A2", "B1", "B2", "C1", "C2")
+    assert result == group(rows[::-1] + rows, END)
+    for candidate in result.groups:
+        reason = next(r for r in candidate.reasons if r.code == "possible_duplicate")
+        card = candidate.key[0]
+        assert dict(reason.facts) == {
+            "keys": ("A1", "C1") if card == "B" else ("B1",),
+            "ids": (f"{card}1", f"{card}2"),
+        }
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        dict(descriptor="PAYPAL*Books"),
+        dict(merchant_id="other"),
+        dict(currency="EUR"),
+        dict(category="TRANSFER_OUT"),
+        dict(amount_cents=1800),
+    ],
+)
+def test_missing_plan_does_not_override_other_duplicate_boundaries(change):
+    first = charge("a", merchant="PayPal", descriptor="PAYPAL*Studio Plan 1")
+    second = charge("b", card="B", merchant="PayPal", descriptor="PAYPAL*Studio")
+    result = group([first, replace(second, **change)], END)
+    assert tracks(result) == {("a",), ("b",)}
+    assert result.disputed_ids == ()
+
+
+def test_another_plan_cannot_supply_a_missing_link_to_a_processor_payee():
+    rows = [
+        charge("a", merchant="PayPal", descriptor="PAYPAL*Studio Plan 1"),
+        charge("b", month=2, merchant="Books", descriptor="Books Plan 1"),
+        charge("c", month=3, merchant="Studio", descriptor="Studio Plan 2"),
+        charge("d", card="B", merchant="Books", descriptor="Books"),
+    ]
+    result = group(rows, END)
+    assert tracks(result) == {("a",), ("b",), ("c",), ("d",)}
+    assert not result.disputed_ids

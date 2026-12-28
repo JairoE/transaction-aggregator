@@ -163,3 +163,48 @@ def test_processor_uses_independently_specific_name_on_either_side():
         == expected
     )
     assert identify(replace(row, merchant="Books")).key != expected.key
+
+
+@pytest.mark.parametrize(
+    ("label", "expected"),
+    [
+        ("Plan ID", "plan"),
+        ("Plan Number", "plan"),
+        ("Tier No.", "tier"),
+        ("Package ID #", "package"),
+        ("Tier Identifier /", "tier"),
+        ("Plan_Nbr:", "plan"),
+    ],
+)
+def test_number_labels_are_canonical_in_both_fields(label, expected):
+    raw = f"Studio {label} 012345"
+    canonical = f"studio {expected} 012345"
+    assert normalize(raw) == canonical
+    named = identify(replace(ROW, merchant=raw, descriptor=canonical))
+    paid = identify(replace(ROW, merchant="PayPal", descriptor=f"PAYPAL*{raw}"))
+    assert named.key == paid.key == (None, canonical, f"{expected} 012345")
+    assert normalize("Studio Plan Number Nine 365") == "studio plan number nine 365"
+
+
+@pytest.mark.parametrize(
+    "label",
+    [
+        "POINT OF SALE",
+        "VISA DEBIT CARD PURCHASE 4321",
+        "MASTERCARD POS DEBIT 1234",
+        "ACH DEBIT",
+        "ACH TRANSFER WEB ID 1234567890",
+        "VISA CHECKCARD XXXX4321",
+        "Debit card ending in 4321",
+        "Recurring American Express payment",
+        "POS PURCHASE",
+    ],
+)
+def test_processor_card_or_rail_label_cannot_identify_a_payee(label):
+    row = replace(ROW, merchant="PayPal", descriptor=f"PAYPAL * {label}")
+    assert identify(row) is None
+    specific = replace(row, merchant="Studio")
+    assert identify(specific).name == "studio"
+    assert identify(replace(row, descriptor=f"PAYPAL * {label} Studio")).name.endswith(
+        "studio"
+    )

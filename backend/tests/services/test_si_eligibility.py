@@ -346,3 +346,42 @@ def test_first_marked_number_cannot_hide_a_different_plan(merchant, prefix):
     old = replace(ROW, merchant=merchant, descriptor=f"{prefix}: #12344")
     new = replace(old, id="b", descriptor=f"{prefix} / 12345")
     assert replacement_pairs([old], [new]) == ()
+
+
+@pytest.mark.parametrize(
+    "label", ["Plan ID", "Plan Number", "Tier No.", "Package ID #"]
+)
+@pytest.mark.parametrize("field", ["merchant", "descriptor"])
+def test_number_label_corrections_require_the_same_plan(field, label):
+    old = replace(ROW, **{field: f"Shop {label} 12345"})
+    same = replace(ROW, id="b", descriptor=f"Shop {label.split()[0]} 12345")
+    other = replace(ROW, id="b", **{field: f"Shop {label} 67890"})
+    assert replacement_pairs([old], [same]) == (("a", "b"),)
+    assert replacement_pairs([old], [other]) == ()
+    assert replacement_pairs([other], [old]) == ()
+
+
+@pytest.mark.parametrize(
+    ("instruction", "kind"),
+    [
+        ("ACH CREDIT CARD PAYMENT AUTOPAY", "card_payment"),
+        ("ACH CREDIT CARD PAYMENT WEB ID 1234567890", "card_payment"),
+        ("ACH TRANSFER WEB ID 1234567890", "transfer"),
+        ("CARD PMT AUTO PAY PPD ID AB1234", "card_payment"),
+        ("ONLINE TRANSFER TRACE NUMBER 1234567", "transfer"),
+    ],
+)
+def test_bank_instruction_can_end_in_administrative_fields(instruction, kind):
+    row = replace(ROW, id="b", descriptor=instruction)
+    result = eligible([row], DAY)
+    assert result.non_spend == (row,)
+    assert result.excluded == (Excluded("b", kind),)
+    assert replacement_pairs([ROW], [row]) == ()
+    service = replace(row, descriptor=f"{instruction} Services Monthly Plan 2")
+    assert eligible([service], DAY).purchases == (service,)
+
+
+@pytest.mark.parametrize("label", ["POINT OF SALE", "VISA DEBIT CARD PURCHASE 4321"])
+def test_processor_metadata_alone_cannot_pass_a_decision(label):
+    old = replace(ROW, merchant="PayPal", descriptor=f"PAYPAL * {label}")
+    assert replacement_pairs([old], [replace(old, id="b")]) == ()

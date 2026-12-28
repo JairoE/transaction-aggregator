@@ -22,11 +22,35 @@ _PROCESSOR = re.compile(
     r"(?:,?\s+(?:inc|incorporated|corp|corporation|llc|ltd|limited)\.?)?"
     r"(?:\s*[*:/#-]+\s*|$)"
 )
-_PLAN = re.compile(r"(?:\b|(?<=_))(plan|tier|package)[\W_]*(\d+)(?=\b|_)")
-_PLACEHOLDER = re.compile(
-    r"(?:(?:online|recurring|automatic|mobile|card|credit|debit) )*"
-    r"(?:payment|purchase|pmt|transaction)(?: \d+)?|mobile wallet"
+_PLAN = re.compile(
+    r"(?:\b|(?<=_))(plan|tier|package)[\W_]*"
+    r"(?:(?:id|identifier|number|no|num|nbr|code)[\W_]*)?(\d+)(?=\b|_)"
 )
+# ACH entry classes and bank reference fields can follow either instruction.
+# Require a numeric component in the reference and consume only complete suffixes.
+_BANK_METADATA = re.compile(
+    r"(?: (?:auto ?(?:pay|pmt)|(?:web|ppd|ccd|tel|trace|company|ref|reference)"
+    r"(?: (?:id|no|number))? [a-z]*\d[a-z0-9]*))+$"
+)
+# Only an entire label composed of transaction metadata is anonymous.
+# A network or payment word inside a real service name stays intact.
+_PLACEHOLDER = re.compile(
+    r"\b(?:online|recurring|automatic|mobile|wallet|card|credit|debit|"
+    r"payment|purchase|pmt|transaction|point of sale|pos|ach|transfer|"
+    r"visa|master ?card|mc|amex|american express|discover|check ?card|"
+    r"ending(?: in)? \d+|x*\d+)\b"
+)
+
+
+def without_bank_metadata(text: str) -> str:
+    """Trim administrative fields from normalized payment instructions."""
+    return _BANK_METADATA.sub("", text)
+
+
+def _specific_payee(name: str) -> str:
+    if not _PLACEHOLDER.sub("", without_bank_metadata(name)).strip():
+        return ""
+    return name
 
 
 def _clean(value: str | None) -> str:
@@ -74,6 +98,11 @@ class Merchant:
     def named_key(self) -> tuple[str | None, str, str]:
         return self.entity_id, self.name, self.plan
 
+    @property
+    def service(self) -> str:
+        """Compare payees across missing plan labels for duplicate review only."""
+        return " ".join(_PLAN.sub(" ", self.name).split()) or self.name
+
 
 def identify(row: Evidence) -> Merchant | None:
     """Return None for an anonymous processor, even when it has an entity ID."""
@@ -83,10 +112,8 @@ def identify(row: Evidence) -> Merchant | None:
     if processor:
         # Either field can supply the payee, even when the other is only a
         # processor prefix. Generic transaction labels supply no identity.
-        if _PLACEHOLDER.fullmatch(merchant):
-            merchant = ""
-        if _PLACEHOLDER.fullmatch(descriptor):
-            descriptor = ""
+        merchant = _specific_payee(merchant)
+        descriptor = _specific_payee(descriptor)
     if merchant_processor and descriptor_processor and merchant and descriptor:
         if merchant != descriptor:
             return None  # conflicting explicit submerchants
