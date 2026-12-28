@@ -178,12 +178,19 @@ def test_non_spend_is_separate_even_before_grouping():
     assert result.excluded == (Excluded("a", "transfer"), Excluded("b", "card_payment"))
 
 
-def test_payment_abbreviation_with_primary_category_and_named_service():
+@pytest.mark.parametrize(
+    "name",
+    [
+        "Card Payment Services Monthly Plan 2",
+        "Credit Card Payment Services Monthly Plan 2",
+    ],
+)
+def test_payment_abbreviation_with_primary_category_and_named_service(name):
     def named(id, name, category):
         return replace(ROW, id=id, merchant=name, descriptor=name, category=category)
 
     payment = named("p", "ACH CREDIT CARD PMT", "Loan Payments")
-    plan = named("s", "Card Payment Services Monthly Plan 2", "Entertainment")
+    plan = named("s", name, "Entertainment")
     loan = named("l", "Installment 2 of 12", "Loan Payments")
     result = eligible([plan, payment, loan], DAY)
     assert result.purchases == (loan, plan)
@@ -192,7 +199,8 @@ def test_payment_abbreviation_with_primary_category_and_named_service():
 
 
 @pytest.mark.parametrize(
-    "descriptor", ["ACH CREDIT CARD PMT BANK", "CREDIT CARD PAYMENT ONLINE"]
+    "descriptor",
+    ["ACH CREDIT CARD PMT BANK", "CREDIT CARD PAYMENT ONLINE", "ACH CREDIT CARD PMT"],
 )
 def test_explicit_payment_instruction_with_reference_and_missing_category(descriptor):
     row = replace(ROW, descriptor=descriptor)
@@ -201,8 +209,12 @@ def test_explicit_payment_instruction_with_reference_and_missing_category(descri
     assert not result.purchases
 
 
-def test_fuzzy_replacement_cannot_change_processor_payee():
-    music = replace(ROW, merchant="PayPal Inc", descriptor="PAYPAL*Music")
+@pytest.mark.parametrize("merchant", ["PayPal Inc", "PayPal Holdings, Inc.", "Wallet"])
+@pytest.mark.parametrize("entity", ["shared", None])
+def test_fuzzy_replacement_cannot_change_processor_payee(merchant, entity):
+    music = replace(
+        ROW, merchant_id=entity, merchant=merchant, descriptor="PAYPAL*Music"
+    )
     books = replace(music, id="b", descriptor="PAYPAL*Books")
     assert replacement_pairs([music], [books]) == ()
     assert replacement_pairs([music], [replace(music, id="b")]) == (("a", "b"),)

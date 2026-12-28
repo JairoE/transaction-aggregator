@@ -18,7 +18,7 @@ from app.reporting.domain import Evidence, Reason
 from .eligibility import Excluded, currency_bucket, eligible, non_spend_kind
 from .merchant import Merchant, identify
 
-GROUPING_VERSION = "2"
+GROUPING_VERSION = "3"
 
 
 @dataclass(frozen=True, slots=True)
@@ -58,7 +58,7 @@ def _phase_tracks(rows: list[Evidence]) -> list[list[Evidence]]:
         assert day is not None
         months[day.year, day.month].append(row)
     paired = [month for month in months.values() if len(month) == 2]
-    if len(paired) < 2 or len(months) - len(paired) > 1:
+    if len(paired) < 2:
         return [rows]
     if any(len(month) > 2 for month in months.values()) or any(
         _gap(*month) < 3 for month in paired
@@ -66,22 +66,27 @@ def _phase_tracks(rows: list[Evidence]) -> list[list[Evidence]]:
         return [rows]
 
     phases = [list(phase) for phase in zip(*paired, strict=True)]
-    # A single unpaired posting must fit exactly one established phase.
+    # Judge every unpaired posting against the same established phases.
+    # A previous assignment must not resolve a later ambiguity.
+    bounds = [
+        (min(r.posted_date.day for r in phase), max(r.posted_date.day for r in phase))
+        for phase in phases
+    ]
     for month in months.values():
         if len(month) == 1:
             row = month[0]
             candidates = [
-                phase
-                for phase in phases
-                if all(abs(r.posted_date.day - row.posted_date.day) <= 4 for r in phase)
+                i
+                for i, (low, high) in enumerate(bounds)
+                if high - 4 <= row.posted_date.day <= low + 4
             ]
             if len(candidates) != 1:
                 return [rows]
-            candidates[0].append(row)
-            candidates[0].sort(key=lambda r: r.posted_date)
+            phases[candidates[0]].append(row)
 
     spreads = []
     for phase in phases:
+        phase.sort(key=lambda r: r.posted_date)
         days = [row.posted_date.day for row in phase]
         spreads.append(max(days) - min(days))
     if max(spreads) > 4:
@@ -96,6 +101,51 @@ def _phase_tracks(rows: list[Evidence]) -> list[list[Evidence]]:
     return phases
 
 
+def _co_billed(rows: list[Evidence]) -> bool:
+    """Require two disjoint pairs within the posting drift window."""
+    previous = None
+    pairs = 0
+    for row in rows:
+        if (
+            previous is not None
+            and previous.amount_cents != row.amount_cents
+            and _gap(previous, row) <= 4
+        ):
+            pairs += 1
+            if pairs == 2:
+                return True
+            previous = None
+        else:
+            previous = row
+    return False
+
+
+def _price_levels(rows: list[Evidence]) -> list[list[Evidence]]:
+    """Small price differences alone cannot establish concurrent plans."""
+    # Use the high end of each band as its fixed reference, so the result
+    # is independent of same-day posting order and cannot drift by chaining.
+    anchors = {}
+    anchor = None
+    for amount in sorted({row.amount_cents for row in rows}, reverse=True):
+        if anchor is None or not compatible_price(anchor, amount):
+            anchor = amount
+        anchors[amount] = anchor
+
+    bands = defaultdict(list)
+    for row in rows:
+        bands[anchors[row.amount_cents]].append(row)
+    levels = []
+    for band in bands.values():
+        if _co_billed(band):
+            exact = defaultdict(list)
+            for row in band:
+                exact[row.amount_cents].append(row)
+            levels.extend(exact.values())
+        else:
+            levels.append(band)
+    return sorted(levels, key=lambda level: level[0].posted_date)
+
+
 def _tracks(rows: list[Evidence]) -> tuple[list[list[Evidence]], str | None]:
     # An exact fortnightly sequence with varying amounts can mimic two
     # monthly plans. Keep it intact, including a possible missed posting.
@@ -106,10 +156,8 @@ def _tracks(rows: list[Evidence]) -> tuple[list[list[Evidence]], str | None]:
 
     # Repeated *interleaved* price levels are evidence of separate plans.
     # Non-overlapping levels (including introductory prices) remain one track.
-    prices = defaultdict(list)
-    for row in rows:
-        prices[row.amount_cents].append(row)
-    repeated = [level for level in prices.values() if len(level) >= 2]
+    prices = _price_levels(rows)
+    repeated = [level for level in prices if len(level) >= 2]
     # One incidental price must not erase two recurring plans. Keep frequent
     # visits or multiple unexplained prices together as contradictory evidence.
     if (
@@ -118,7 +166,7 @@ def _tracks(rows: list[Evidence]) -> tuple[list[list[Evidence]], str | None]:
         and all((_typical_gap(level) or 0) >= 3 for level in repeated)
         and any(a[-1].posted_date >= b[0].posted_date for a, b in pairwise(repeated))
     ):
-        return list(prices.values()), "concurrent_amounts"
+        return prices, "concurrent_amounts"
     phases = _phase_tracks(rows)
     return phases, "concurrent_phases" if len(phases) > 1 else None
 

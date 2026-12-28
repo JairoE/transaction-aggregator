@@ -18,6 +18,7 @@ _PROCESSOR = re.compile(
     r"^(?:pay\s*pal|pp|stripe|sq|square|tst|toast|shopify|shop pay|"
     r"amazon pay|apple pay|apple\.com/bill|google pay|google|venmo|"
     r"cash app|[\w-]+ pay)"
+    r"(?:\s+holdings?)?"
     r"(?:,?\s+(?:inc|incorporated|corp|corporation|llc|ltd|limited)\.?)?"
     r"(?:\s*[*:/#-]+\s*|$)"
 )
@@ -70,11 +71,15 @@ def identify(row: Evidence) -> Merchant | None:
         if merchant != descriptor:
             return None  # conflicting explicit submerchants
     entity = row.merchant_id or None
-    name = merchant or descriptor
-    # A descriptor can include a processor around an ordinary named entity.
-    # A processor listed as the merchant itself needs the extra payee key.
+    # An explicit processor payee outranks an alias, even one we don't
+    # recognize as a processor. A prefix echoing an ordinary merchant
+    # adds no identity information and must not break entity-based renames.
+    explicit_payee = descriptor if descriptor_processor else ""
+    name = explicit_payee or merchant or descriptor
     submerchant = ""
-    if merchant_processor or (not merchant and descriptor_processor):
+    if merchant_processor or (
+        descriptor_processor and (not merchant or name != merchant)
+    ):
         if name in {"", "payment", "purchase", "online payment", "recurring payment"}:
             return None
         submerchant = name

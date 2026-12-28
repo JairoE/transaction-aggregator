@@ -255,12 +255,15 @@ def test_cross_card_overlap_stays_on_original_cards_when_posting_order_flips():
     assert result.disputed_ids == tuple("abcdef")
 
 
-def test_shared_processor_legal_name_and_entity_cannot_merge_payees():
+@pytest.mark.parametrize("merchant", ["PayPal Inc", "PayPal Holdings, Inc.", "Wallet"])
+@pytest.mark.parametrize("entity", ["shared", None])
+def test_shared_processor_alias_cannot_merge_payees(merchant, entity):
     rows = [
         charge(
             str(m),
             m,
-            merchant="PayPal Inc",
+            merchant_id=entity,
+            merchant=merchant,
             descriptor="PAYPAL*Music" if m % 2 else "PAYPAL*Books",
         )
         for m in range(1, 7)
@@ -282,6 +285,71 @@ def test_two_phases_survive_one_missing_observation(missing):
         for d in (2, 23)
     }
     assert all("concurrent_phases" in codes(c) for c in result.groups)
+
+
+def test_unpaired_months_can_each_extend_a_unique_recurring_phase():
+    missing = {(2, 3), (5, 24)}
+    months = range(1, 7)
+    days = (3, 24)
+    rows = [
+        charge(f"{m}-{d}", m, d) for m in months for d in days if (m, d) not in missing
+    ]
+    result = group(rows, END)
+    assert tracks(result) == {
+        tuple(f"{m}-{d}" for m in months if (m, d) not in missing) for d in days
+    }
+    assert result == group(rows[::-1], END)
+
+
+def test_ambiguous_unpaired_month_is_not_assigned_by_input_order():
+    rows = [charge(f"{m}-{d}", m, d) for m in range(1, 4) for d in (3, 9)]
+    rows.extend([charge("clear", 4, 3), charge("unclear", 5, 6)])
+    assert tracks(group(rows, END)) == {tuple(row.id for row in rows)}
+
+
+@pytest.mark.parametrize("amount", [1220, 1260])
+@pytest.mark.parametrize("interval", [14, None])
+@pytest.mark.parametrize("incidental", [False, True])
+def test_stable_price_variation_on_one_schedule_stays_together(
+    interval, amount, incidental
+):
+    rows = [
+        charge(
+            str(i),
+            posted_date=(
+                START + timedelta(days=interval * i + i % 2)
+                if interval
+                else date(2026, i + 1, 12)
+            ),
+            amount=amount if i % 2 else 1200,
+        )
+        for i in range(8)
+    ]
+    if incidental:
+        rows[2] = replace(rows[2], amount_cents=4200)
+    result = group(rows, END)
+    assert tracks(result) == {tuple(row.id for row in rows)}
+    assert result == group(rows[::-1] + rows[:2], END)
+
+
+def test_price_tolerance_does_not_hide_repeated_simultaneous_billing():
+    rows = [
+        charge(f"{m}-{a}", m, 12, amount=a) for m in range(1, 5) for a in (1200, 1220)
+    ]
+    assert tracks(group(rows, END)) == {
+        tuple(f"{m}-{a}" for m in range(1, 5)) for a in (1200, 1220)
+    }
+
+
+def test_another_concurrent_plan_does_not_fragment_a_stable_price_band():
+    rows = [
+        charge(f"{m}-{name}", m, 12, amount=amount)
+        for m in range(1, 7)
+        for name, amount in (("base", 1200 + 20 * (m % 2)), ("extra", 2400))
+    ]
+    assert tracks(group(rows, END)) == {
+        tuple(f"{m}-{name}" for m in range(1, 7)) for name in ("base", "extra")
+    }
 
 
 def test_single_other_price_does_not_hide_concurrent_amounts():

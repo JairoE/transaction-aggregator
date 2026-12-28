@@ -54,10 +54,10 @@ def non_spend_kind(row: Evidence) -> StreamKind | None:
     # Plaid's primary "Loan Payments" also covers installments. Look for
     # the actual payment instruction, not a service with "card payment" in its name.
     if (
-        "card payment" in category
+        re.search(r"\bcard payments?$", category)
         or re.search(r"\bpayment thank you\b", descriptor)
-        or re.search(r"\b(?:ach|credit) card (?:payment|pmt)\b", descriptor)
-        or re.search(r"\bcard (?:payment|pmt)(?: \d+)?$", descriptor)
+        or re.search(r"\bach (?:credit )?card (?:payment|pmt)\b", descriptor)
+        or re.search(r"\bcard (?:payment|pmt)(?: online)?(?: \d+)?$", descriptor)
         or (
             category == "loan payments"
             and re.search(r"\bcard (?:payment|pmt)\b", descriptor)
