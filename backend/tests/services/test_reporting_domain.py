@@ -250,6 +250,7 @@ def test_snapshot_serializes_frozen_values_to_detached_json_primitives(snapshot)
     ]
     assert payload["items"][0]["frequency"] == "weekly"
     assert type(payload["items"][0]["frequency"]) is str
+    assert payload["items"][0]["previous"] is None
     assert payload["items"][0]["reasons"] == [
         {"code": "matched_slots", "facts": {"count": 3, "drift_days": [0, 1, -2]}}
     ]
@@ -277,6 +278,70 @@ def test_snapshot_serializes_frozen_values_to_detached_json_primitives(snapshot)
         snapshot.totals[0].actual_cents = 0
     with pytest.raises(FrozenInstanceError):
         snapshot.partial = False
+
+
+@pytest.mark.parametrize("cents", [0, -500])
+def test_item_expected_amount_must_be_positive(snapshot, cents):
+    with pytest.raises(ValueError, match="positive"):
+        replace(snapshot.items[0], expected=Money("USD", cents))
+
+
+@pytest.mark.parametrize("cents", [0, -500])
+def test_renewal_amount_must_be_positive(snapshot, cents):
+    with pytest.raises(ValueError, match="positive"):
+        replace(snapshot.renewals[0], amount=Money("USD", cents))
+
+
+@pytest.mark.parametrize(
+    ("record_name", "field"),
+    [
+        ("renewal", "date"),
+        ("charge", "date"),
+        ("history_charge", "date"),
+        ("item", "next_date"),
+        ("source", "earliest_posted_date"),
+        ("source", "latest_posted_date"),
+    ],
+)
+def test_snapshot_records_reject_instants_in_civil_date_fields(
+    snapshot, record_name, field
+):
+    item = snapshot.items[0]
+    records = {
+        "renewal": snapshot.renewals[0],
+        "charge": item.last,
+        "history_charge": item.history[0],
+        "item": item,
+        "source": snapshot.sources[0],
+    }
+    with pytest.raises(TypeError, match="civil date"):
+        replace(records[record_name], **{field: KNOWLEDGE_AT})
+
+
+def test_snapshot_projects_charge_summaries_from_history_charges(snapshot):
+    item = snapshot.items[0]
+    purchase = HistoryCharge(
+        date(2028, 2, 1),
+        Money("USD", 1200),
+        ChargeRole.PURCHASE,
+        institution="Sample Bank",
+        card="Sample Card",
+        mask="1234",
+    )
+    item = replace(item, last=purchase, previous=purchase, history=(purchase,))
+    payload = replace(snapshot, items=(item,)).to_json_dict()["items"][0]
+    summary = {"date": "2028-02-01", "amount": {"currency": "USD", "cents": 1200}}
+
+    assert payload["last"] == payload["previous"] == summary
+    assert payload["history"] == [
+        {
+            **summary,
+            "role": "purchase",
+            "institution": "Sample Bank",
+            "card": "Sample Card",
+            "mask": "1234",
+        }
+    ]
 
 
 def test_totals_and_snapshot_reject_unsafe_money_or_fact_values(snapshot):

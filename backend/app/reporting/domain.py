@@ -185,6 +185,11 @@ class Renewal:
     date: date
     amount: Money
 
+    def __post_init__(self) -> None:
+        _validate_civil_date(self.date)
+        if self.amount.cents <= 0:
+            raise ValueError("renewal amount must be positive")
+
 
 @dataclass(frozen=True, slots=True)
 class Change:
@@ -200,6 +205,9 @@ class Charge:
     date: date
     amount: Money
 
+    def __post_init__(self) -> None:
+        _validate_civil_date(self.date)
+
 
 @dataclass(frozen=True, slots=True)
 class HistoryCharge(Charge):
@@ -209,6 +217,7 @@ class HistoryCharge(Charge):
     mask: str | None = None
 
     def __post_init__(self) -> None:
+        Charge.__post_init__(self)
         object.__setattr__(self, "mask", normalize_card_mask(self.mask))
 
 
@@ -250,7 +259,15 @@ class Item:
     duplicate_ids: tuple[str, ...]
 
     def __post_init__(self) -> None:
+        if self.expected is not None and self.expected.cents <= 0:
+            raise ValueError("expected amount must be positive")
+        if self.next_date is not None:
+            _validate_civil_date(self.next_date)
         object.__setattr__(self, "mask", normalize_card_mask(self.mask))
+        for field_name in ("last", "previous"):
+            charge = getattr(self, field_name)
+            if isinstance(charge, HistoryCharge):
+                object.__setattr__(self, field_name, Charge(charge.date, charge.amount))
 
 
 @dataclass(frozen=True, slots=True)
@@ -265,6 +282,10 @@ class SourceHealth:
     latest_posted_date: date | None = None
 
     def __post_init__(self) -> None:
+        if self.earliest_posted_date is not None:
+            _validate_civil_date(self.earliest_posted_date)
+        if self.latest_posted_date is not None:
+            _validate_civil_date(self.latest_posted_date)
         if self.cache_as_of is not None:
             object.__setattr__(self, "cache_as_of", utc_datetime(self.cache_as_of))
         object.__setattr__(self, "state", SourceState(self.state))
