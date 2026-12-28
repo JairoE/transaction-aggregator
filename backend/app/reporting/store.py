@@ -250,10 +250,9 @@ def _decode(expected, value, *, identifier=False):
     if expected in (date, datetime):
         return expected.fromisoformat(value)
     if expected in (str, int, bool) and type(value) is expected:
-        if (
-            expected is str
-            and not identifier
-            and domain._safe_bank_label(value) != value
+        if expected is str and (
+            "\0" in value
+            or (not identifier and domain._safe_bank_label(value) != value)
         ):
             raise ValueError
         return value
