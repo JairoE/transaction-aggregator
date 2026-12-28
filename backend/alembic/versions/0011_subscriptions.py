@@ -115,6 +115,7 @@ def upgrade() -> None:
         ),
         sa.ForeignKeyConstraint(["owner_id"], ["owners.id"], ondelete="CASCADE"),
         sa.PrimaryKeyConstraint("owner_id", "id"),
+        sqlite_with_rowid=False,
     )
     op.create_index(
         "ix_si_streams_status", "si_streams", ["owner_id", "status"], unique=False
@@ -199,6 +200,7 @@ def upgrade() -> None:
         sa.UniqueConstraint(
             "owner_id", "parent_id", "child_id", name="ux_si_lineage_edge"
         ),
+        sqlite_with_rowid=False,
     )
     op.create_index(
         "ix_si_lineage_child", "si_lineage", ["owner_id", "child_id"], unique=False
@@ -220,6 +222,7 @@ def upgrade() -> None:
         sa.UniqueConstraint(
             "owner_id", "connection_id", "provider_id", name="ux_si_sources_provider"
         ),
+        sqlite_with_rowid=False,
     )
     op.create_index(
         "ix_si_sources_card", "si_sources", ["owner_id", "card_id"], unique=False
@@ -259,6 +262,7 @@ def upgrade() -> None:
             "decision_version",
             name="ux_si_assignments_version",
         ),
+        sqlite_with_rowid=False,
     )
     op.create_table(
         "si_evidence",
@@ -322,6 +326,7 @@ def upgrade() -> None:
         sa.UniqueConstraint(
             "owner_id", "source_id", "valid_from", name="ux_si_evidence_start"
         ),
+        sqlite_with_rowid=False,
     )
     op.create_index(
         "ix_si_evidence_predecessor", "si_evidence", ["owner_id", "predecessor_id"]
@@ -371,6 +376,7 @@ def upgrade() -> None:
         sa.UniqueConstraint(
             "owner_id", "source_id", "valid_from", name="ux_si_memberships_start"
         ),
+        sqlite_with_rowid=False,
     )
     op.create_index(
         "ix_si_memberships_stream",
@@ -427,8 +433,10 @@ def upgrade() -> None:
         sa.UniqueConstraint(
             "owner_id", "evidence_id", name="ux_si_currency_approvals_version"
         ),
+        sqlite_with_rowid=False,
     )
     _cache_guards()
+    _cache_parent_guards()
     _history_guards()
     _graph_guards()
 
@@ -529,21 +537,66 @@ def _cache_guards() -> None:
     )
 
 
+# The legacy parents still have rowids. Protect their unique keys only where
+# replacement would cascade into subscription history. Ordinary deletes purge.
+_CACHE_PARENTS = {
+    "owners": (
+        "p.email = NEW.email",
+        """EXISTS (SELECT 1 FROM si_streams WHERE owner_id = p.id)
+        OR EXISTS (SELECT 1 FROM si_sources WHERE owner_id = p.id)""",
+    ),
+    "bank_connections": (
+        """p.plaid_item_id = NEW.plaid_item_id
+        OR (p.owner_id = NEW.owner_id AND p.institution_id = NEW.institution_id
+            AND p.lifecycle_status = 'active' AND NEW.lifecycle_status = 'active')""",
+        "EXISTS (SELECT 1 FROM si_sources WHERE connection_id = p.id)",
+    ),
+    "card_accounts": (
+        "p.plaid_account_id = NEW.plaid_account_id",
+        """EXISTS (SELECT 1 FROM si_sources WHERE card_id = p.id)
+        OR EXISTS (SELECT 1 FROM si_evidence WHERE card_id = p.id)""",
+    ),
+}
+
+
+def _cache_parent_guards() -> None:
+    for table, (alternate, history) in _CACHE_PARENTS.items():
+        for event in ("INSERT", "UPDATE"):
+            skip = "AND p.rowid != OLD.rowid" if event == "UPDATE" else ""
+            _reject(
+                f"{table}_protect_{event}",
+                f"{event} ON {table}",
+                f"""EXISTS (SELECT 1 FROM {table} p
+                    WHERE (p.rowid = NEW.rowid OR p.id = NEW.id OR {alternate})
+                    {skip} AND ({history}))""",
+            )
+
+
 def _history_guards() -> None:
     for table in ("provenance", "streams", "state", "memberships"):
         _reject(f"{table}_identity", f"UPDATE OF owner_id, id ON si_{table}", "1")
     for table in ("decisions", "assignments", "currency_approvals", "lineage"):
         _reject(f"{table}_immutable", f"UPDATE ON si_{table}", "1")
-    # REPLACE can skip DELETE triggers when recursive triggers are disabled.
-    # Decisions have no SQLite rowid, so these are the only conflicting keys.
-    _reject(
-        "decisions_append_only",
-        "INSERT ON si_decisions",
-        """EXISTS (SELECT 1 FROM si_decisions
-            WHERE owner_id = NEW.owner_id AND id = NEW.id)
-        OR EXISTS (SELECT 1 FROM si_decisions
-            WHERE owner_id = NEW.owner_id AND version = NEW.version)""",
-    )
+    # REPLACE can skip DELETE triggers. These tables have no implicit rowid,
+    # so guard each primary and alternate key before SQLite removes any row.
+    # The interval overlap checks also cover duplicate starts and open versions.
+    for table, alternate in (
+        ("decisions", ("version",)),
+        ("lineage", ("parent_id", "child_id")),
+        ("assignments", ("source_id", "decision_version")),
+        ("currency_approvals", ("evidence_id",)),
+        ("sources", ("connection_id", "provider_id")),
+        ("streams", ()),
+        ("evidence", ()),
+        ("memberships", ()),
+    ):
+        lookup = f"SELECT 1 FROM si_{table} WHERE owner_id = NEW.owner_id AND "
+        conflict = f"EXISTS ({lookup}id = NEW.id)"
+        if alternate:
+            match = " AND ".join(f"{key} = NEW.{key}" for key in alternate)
+            conflict += f" OR EXISTS ({lookup}{match})"
+        _reject(f"{table}_append_only", f"INSERT ON si_{table}", conflict)
+
     for table in ("decisions", "lineage"):
         _reject(
             f"{table}_retain",
@@ -560,14 +613,19 @@ def _history_guards() -> None:
         "1",
     )
     _reject(
-        "evidence_closed",
-        "UPDATE OF valid_to ON si_evidence",
-        "OLD.valid_to IS NOT NULL",
+        "memberships_version",
+        "UPDATE OF source_id, valid_from ON si_memberships",
+        "1",
     )
     # The open-version indexes alone cannot detect two overlapping closed intervals.
     for table in ("evidence", "memberships"):
+        _reject(
+            f"{table}_closed",
+            f"UPDATE ON si_{table}",
+            "OLD.valid_to IS NOT NULL",
+        )
         for event in ("INSERT", "UPDATE"):
-            skip = "AND v.rowid != OLD.rowid" if event == "UPDATE" else ""
+            skip = "AND v.id != OLD.id" if event == "UPDATE" else ""
             _reject(
                 f"{table}_overlap_{event}",
                 f"{event} ON si_{table}",
@@ -611,6 +669,9 @@ def _graph_guards() -> None:
 
 def downgrade() -> None:
     # SQLite drops indexes and triggers owned by dropped tables automatically.
+    for parent in _CACHE_PARENTS:
+        for event in ("INSERT", "UPDATE"):
+            op.execute(f"DROP TRIGGER si_{parent}_protect_{event}")
     for trigger in ("transaction_move", "card_move", "connection_move"):
         op.execute(f"DROP TRIGGER si_{trigger}")
     for table in (

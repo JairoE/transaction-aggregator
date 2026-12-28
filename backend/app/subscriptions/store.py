@@ -5,8 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import date, datetime
 
-from sqlalchemy import and_, case, or_, select
-from sqlalchemy.dialects.sqlite import insert
+from sqlalchemy import and_, case, insert, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models import BankConnection, CardAccount, Transaction
@@ -56,27 +55,31 @@ async def source_id_for_transaction(
         raise LookupError("transaction unavailable")
 
     provider_id, card_id = row
-    await session.execute(
-        insert(Source)
-        .values(
-            owner_id=owner_id,
-            connection_id=connection_id,
-            provider_id=provider_id,
-            card_id=card_id,
+    # The insert guard rejects conflicting identities before ON CONFLICT runs.
+    # UPDATE first takes SQLite's writer lock even on a miss, so concurrent
+    # resolutions cannot both decide to insert the same provider identity.
+    source_id = await session.scalar(
+        update(Source)
+        .where(
+            Source.owner_id == owner_id,
+            Source.connection_id == connection_id,
+            Source.provider_id == provider_id,
         )
-        .on_conflict_do_update(
-            index_elements=[Source.owner_id, Source.connection_id, Source.provider_id],
-            set_={"card_id": card_id},
-            where=Source.card_id != card_id,
-        )
+        .values(card_id=card_id)
+        .returning(Source.id)
     )
+    if source_id is not None:
+        return source_id
     return (
         await session.scalars(
-            select(Source.id).where(
-                Source.owner_id == owner_id,
-                Source.connection_id == connection_id,
-                Source.provider_id == provider_id,
+            insert(Source)
+            .values(
+                owner_id=owner_id,
+                connection_id=connection_id,
+                provider_id=provider_id,
+                card_id=card_id,
             )
+            .returning(Source.id)
         )
     ).one()
 

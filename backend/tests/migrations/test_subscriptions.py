@@ -10,7 +10,7 @@ from alembic.script import ScriptDirectory
 from sqlalchemy import create_engine, select
 from sqlalchemy.orm import Session
 
-from app.models import BankConnection, CardAccount, Owner, SyncJob, Transaction
+from app.models import BankConnection, Base, CardAccount, Owner, SyncJob, Transaction
 from tests.conftest import alembic_config
 
 
@@ -77,6 +77,22 @@ def test_populated_round_trip(tmp_path: Path) -> None:
             db.execute("PRAGMA foreign_keys = ON")
             assert not db.execute("PRAGMA foreign_key_check").fetchall()
             if target == "0011":
+                for name in (
+                    "si_streams",
+                    "si_sources",
+                    "si_decisions",
+                    "si_lineage",
+                    "si_assignments",
+                    "si_currency_approvals",
+                    "si_evidence",
+                    "si_memberships",
+                ):
+                    table = Base.metadata.tables[name]
+                    assert not table.dialect_options["sqlite"]["with_rowid"]
+                    with pytest.raises(
+                        sqlite3.OperationalError, match="no such column: rowid"
+                    ):
+                        db.execute(f"SELECT rowid FROM {name}")
                 db.execute("INSERT INTO si_state (owner_id,id) VALUES ('a','state')")
                 db.execute("""
                     INSERT INTO si_sources (owner_id,id,connection_id,card_id,provider_id)

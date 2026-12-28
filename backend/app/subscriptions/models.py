@@ -149,6 +149,7 @@ class Source(_Owned, Base):
             "owner_id", "connection_id", "provider_id", name="ux_si_sources_provider"
         ),
         Index("ix_si_sources_card", "owner_id", "card_id"),
+        {"sqlite_with_rowid": False},
     )
 
     connection_id: Mapped[str] = mapped_column(
@@ -183,6 +184,7 @@ class EvidenceVersion(_Owned, Base):
         ),
         Index("ix_si_evidence_predecessor", "owner_id", "predecessor_id"),
         Index("ix_si_evidence_card_date", "owner_id", "card_id", "posted_date"),
+        {"sqlite_with_rowid": False},
     )
 
     source_id: Mapped[str] = mapped_column(String(36))
@@ -233,6 +235,7 @@ class Stream(_Owned, Base):
         ),
         _parent("survivor_id", "si_streams"),
         Index("ix_si_streams_status", "owner_id", "status"),
+        {"sqlite_with_rowid": False},
     )
 
     created_at: Mapped[datetime] = mapped_column(UtcDateTime, default=utcnow)
@@ -257,6 +260,7 @@ class Membership(_Owned, Base):
         *_interval("memberships"),
         _parent("stream_id", "si_streams"),
         Index("ix_si_memberships_stream", "owner_id", "stream_id", "valid_from"),
+        {"sqlite_with_rowid": False},
     )
 
     stream_id: Mapped[str] = mapped_column(String(36))
@@ -310,6 +314,7 @@ class Lineage(_Owned, Base):
             "owner_id", "parent_id", "child_id", name="ux_si_lineage_edge"
         ),
         Index("ix_si_lineage_child", "owner_id", "child_id"),
+        {"sqlite_with_rowid": False},
     )
 
     parent_id: Mapped[str] = mapped_column(String(36))
@@ -334,6 +339,7 @@ class Assignment(_Owned, Base):
             "decision_version",
             name="ux_si_assignments_version",
         ),
+        {"sqlite_with_rowid": False},
     )
 
     source_id: Mapped[str] = mapped_column(String(36))
@@ -351,6 +357,7 @@ class CurrencyApproval(_Owned, Base):
             "owner_id", "evidence_id", name="ux_si_currency_approvals_version"
         ),
         CheckConstraint("currency = 'USD'", name="ck_si_currency_approvals_currency"),
+        {"sqlite_with_rowid": False},
     )
 
     evidence_id: Mapped[str] = mapped_column(String(36))

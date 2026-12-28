@@ -1,7 +1,8 @@
+import asyncio
 from datetime import UTC, date, datetime
 
 import pytest
-from sqlalchemy import delete, func, select, text, update
+from sqlalchemy import delete, func, insert, literal, select, text, update
 from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -18,6 +19,7 @@ from app.subscriptions.models import (
     Stream,
 )
 from app.subscriptions.store import load_evidence, source_id_for_transaction
+from tests.fakes import plaid
 
 DAY = date(2026, 3, 10)
 OBSERVED = datetime(2026, 3, 11, tzinfo=UTC)
@@ -330,6 +332,206 @@ async def test_decisions_cannot_be_replaced_with_recursive_triggers_off(cache):
         ("a", 2, "dismiss", "Manual name"),
         ("b", 1, "dismiss", None),
     ]
+
+
+async def test_concurrent_resolution_reuses_the_same_source(cache, database):
+    await cache.commit()
+
+    async def resolve():
+        async with database.session() as session:
+            source = await source_id_for_transaction(session, "a", "bank-a", "tx")
+            await session.commit()
+            return source
+
+    first, second = await asyncio.gather(resolve(), resolve())
+    assert first == second
+    assert await count(cache, Source) == 1
+
+
+@pytest.fixture
+async def history(cache):
+    await cache.execute(text("PRAGMA recursive_triggers = OFF"))
+    assert await cache.scalar(text("PRAGMA foreign_keys")) == 1
+    source = await source_id_for_transaction(cache, "a", "bank-a", "tx")
+    await save(cache, *(Stream(owner_id="a", id=i) for i in ("s", "child", "other")))
+    await save(
+        cache,
+        evidence(source, id="reviewed"),
+        Membership(owner_id="a", stream_id="s", source_id=source, valid_from=1),
+    )
+    await save(
+        cache,
+        decision(1, "split"),
+        decision(2, "split"),
+        decision(3, "confirm_currency"),
+        decision(4, "confirm_currency"),
+    )
+    await save(
+        cache,
+        Assignment(
+            owner_id="a",
+            stream_id="s",
+            source_id=source,
+            action="pin",
+            decision_version=1,
+        ),
+        Lineage(owner_id="a", parent_id="s", child_id="child", decision_version=1),
+        CurrencyApproval(
+            owner_id="a", evidence_id="reviewed", currency="USD", decision_version=3
+        ),
+    )
+    return source
+
+
+async def reject_replacement(session, model, target=None, **changes):
+    table = model.__table__
+    columns = [literal(changes[c.name]) if c.name in changes else c for c in table.c]
+    source = select(*columns)
+    if target is not None:
+        source = source.where(table.c.id == target)
+    replacement = (
+        insert(table).prefix_with("OR REPLACE").from_select(table.c.keys(), source)
+    )
+    with pytest.raises(IntegrityError) as error:
+        async with session.begin_nested():
+            await session.execute(replacement)
+    prefix = table.name if table.name.startswith("si_") else f"si_{table.name}"
+    assert str(error.value.orig).startswith(f"{prefix}_")
+
+
+async def test_replacement_cannot_redirect_history_or_cascade_from_its_parents(
+    cache, history
+):
+    await reject_replacement(cache, Lineage, child_id="other", decision_version=2)
+    await reject_replacement(cache, Lineage, id="new", decision_version=2)
+    await reject_replacement(cache, Assignment, decision_version=2)
+    await reject_replacement(cache, Assignment, id="new", action="exclude")
+    await reject_replacement(cache, CurrencyApproval, decision_version=4)
+    await reject_replacement(cache, CurrencyApproval, id="new", decision_version=4)
+    await reject_replacement(cache, Source, id="new")
+    another = transaction("another")
+    another.plaid_transaction_id = "other-provider"
+    await save(cache, another)
+    await reject_replacement(cache, Source, provider_id="other-provider")
+    await reject_replacement(cache, Stream, target="s", status="active")
+    assert await source_id_for_transaction(cache, "a", "bank-a", "tx") == history
+    assert await cache.scalar(select(Lineage.decision_version)) == 1
+    assert await cache.scalar(select(Assignment.action)) == "pin"
+    assert await cache.scalar(select(CurrencyApproval.decision_version)) == 3
+    assert not (await cache.execute(text("PRAGMA foreign_key_check"))).all()
+
+
+async def test_closed_versions_keep_membership_and_review_after_replacement_attempts(
+    cache, history
+):
+    for model in (EvidenceVersion, Membership):
+        await reject_replacement(cache, model, id="new", valid_from=2)
+        await cache.execute(update(model).values(valid_to=2))
+        await reject_replacement(cache, model, id="new")
+        await reject_replacement(cache, model, valid_from=2, valid_to=None)
+        with pytest.raises(IntegrityError):
+            await cache.execute(update(model).values(valid_to=3))
+    with pytest.raises(IntegrityError):
+        await cache.execute(update(Membership).values(stream_id="child"))
+    await cache.execute(update(Stream).values(version=1))
+    await save(
+        cache,
+        evidence(history, 2),
+        Membership(owner_id="a", stream_id="child", source_id=history, valid_from=2),
+    )
+    [old] = await load_evidence(cache, "a", 1, decision_version=3)
+    [current] = await load_evidence(cache, "a", 2)
+    assert old.version_id == "reviewed" and old.currency_source == "owner_confirmed"
+    assert (
+        current.version_id != old.version_id
+        and current.currency_source == "legacy_unknown"
+    )
+    assert list(
+        await cache.scalars(
+            select(Membership.stream_id).order_by(Membership.valid_from)
+        )
+    ) == ["s", "child"]
+    assert not (await cache.execute(text("PRAGMA foreign_key_check"))).all()
+
+
+@pytest.mark.parametrize(
+    ("model", "target", "other"),
+    [
+        (CardAccount, "card-a", "card-b"),
+        (BankConnection, "bank-a", "bank-b"),
+        (Owner, "a", "b"),
+    ],
+)
+async def test_legacy_parent_replacement_cannot_purge_history(
+    cache, history, model, target, other
+):
+    table = model.__tablename__
+    # Different primary key, same unique email, account or active institution.
+    await reject_replacement(cache, model, target=target, id="new")
+    for operation in (
+        f"INSERT OR REPLACE INTO {table} SELECT * FROM {table} WHERE id=:target",
+        f"UPDATE OR REPLACE {table} SET rowid=(SELECT rowid FROM {table} WHERE id=:target) WHERE id=:other",
+    ):
+        with pytest.raises(IntegrityError, match="si_"):
+            async with cache.begin_nested():
+                await cache.execute(text(operation), {"target": target, "other": other})
+    assert await count(cache, CurrencyApproval) == 1
+    assert await count(cache, Lineage) == 1
+
+
+async def test_cache_updates_sync_replay_and_disconnect_with_evidence(
+    db_session,
+    connected_connection,
+    owner,
+    sync_service,
+    connection_service,
+    fake_plaid,
+):
+    bank = connected_connection.id
+    charge = plaid.transaction("provider", "acct-credit-1", posted=DAY, amount="12.00")
+    fake_plaid.script_sync(
+        connected_connection.access_token,
+        [
+            plaid.page(added=[charge]),
+            plaid.page(
+                request_cursor="cursor-1", added=[charge], next_cursor="cursor-2"
+            ),
+        ],
+    )
+    assert (await sync_service.synchronize(bank)).added == 1
+    tx = await db_session.scalar(select(Transaction))
+    source = await source_id_for_transaction(db_session, owner.id, bank, tx.id)
+    await save(
+        db_session,
+        evidence(
+            source,
+            owner_id=owner.id,
+            connection_id=bank,
+            card_id=tx.card_account_id,
+            institution_id="ins_128026",
+        ),
+    )
+    await db_session.execute(update(Owner).values(email="updated@example.org"))
+    await db_session.execute(update(CardAccount).values(name="Updated"))
+    await db_session.commit()
+    assert (await sync_service.synchronize(bank)).added == 0
+    assert await source_id_for_transaction(db_session, owner.id, bank, tx.id) == source
+    assert len(await load_evidence(db_session, owner.id, 1)) == 1
+    await connection_service.disconnect(owner, bank)
+    assert (
+        await count(db_session, Source) == await count(db_session, EvidenceVersion) == 0
+    )
+    assert await db_session.scalar(select(BankConnection.lifecycle_status)) == "removed"
+
+
+@pytest.mark.parametrize("parent", [Source, CardAccount, BankConnection, Owner])
+async def test_purge_cascades_still_remove_history(cache, history, parent):
+    await cache.execute(delete(parent))
+    for model in (Source, EvidenceVersion, Assignment, Membership, CurrencyApproval):
+        assert await count(cache, model) == 0
+    assert await count(cache, Decision) == (0 if parent is Owner else 4)
+    assert await count(cache, Lineage) == (0 if parent is Owner else 1)
+    assert not (await cache.execute(text("PRAGMA foreign_key_check"))).all()
 
 
 async def test_decisions_approvals_and_source_purge(cache):
