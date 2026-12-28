@@ -66,4 +66,5 @@ jobs:
           PY
 
       - name: Run application checks
-        run: make check
+        # The backend static-app tests need the built frontend.
+        run: make -j1 build check
