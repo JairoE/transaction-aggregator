@@ -1,0 +1,255 @@
+from dataclasses import asdict, replace
+from datetime import UTC, date, datetime, timedelta
+
+import pytest
+
+from app.reporting.domain import CurrencySource, Evidence
+from app.subscriptions.eligibility import Excluded
+from app.subscriptions.grouping import compatible_price, group
+from tests.si_data import Case, Cutoff, Event, replay
+
+START = date(2026, 1, 1)
+END = date(2026, 12, 31)
+NOW = datetime(2026, 1, 1, tzinfo=UTC)
+
+
+def charge(id, month=1, day=1, amount=1200, card="A", **changes):
+    return replace(
+        Evidence(
+            id,
+            card,
+            "bank",
+            date(2026, month, day),
+            amount,
+            "USD",
+            CurrencySource.EXPLICIT,
+            "entity",
+            "Studio",
+            "Studio POS 7711",
+            None,
+            None,
+            NOW,
+        ),
+        **changes,
+    )
+
+
+def tracks(result):
+    return {tuple(row.id for row in candidate.purchases) for candidate in result.groups}
+
+
+def codes(candidate):
+    return {reason.code for reason in candidate.reasons}
+
+
+def test_pending_posted_removal_and_replay_through_fixture_boundary():
+    pending = charge("pending")
+    posted = charge("posted", predecessor_id="pending")
+    first = Event(NOW, 1, "add", "pending", "connection", pending, True)
+    second = Event(
+        NOW + timedelta(days=1),
+        2,
+        "replace",
+        "posted",
+        "connection",
+        posted,
+        False,
+        "pending",
+    )
+    third = Event(NOW + timedelta(days=2), 3, "remove", "posted", "connection")
+    cutoffs = [
+        Cutoff(event.observed_at + timedelta(hours=6), START)
+        for event in (first, second, third)
+    ]
+    case = Case(
+        "case",
+        (),
+        "owner",
+        ("pending", "posted"),
+        "monthly",
+        "stream",
+        cutoffs[1],
+        (first, second, third),
+        (),
+    )
+
+    def at(cutoff):
+        rows = [Evidence(**asdict(e)) for e in replay(case, cutoff).evidence]
+        return group(rows + rows, cutoff.as_of)
+
+    assert tracks(at(cutoffs[0])) == set()
+    assert tracks(at(cutoffs[1])) == {("posted",)}
+    assert tracks(at(cutoffs[2])) == set()
+
+
+def test_currency_isolation_legacy_review_and_credit_order():
+    rows = [
+        charge("u"),
+        charge("e", currency="EUR"),
+        charge("v", 2, currency_source="owner_confirmed"),
+        charge("l", currency_source="legacy_unknown"),
+        charge("m", currency_source="missing", currency=None),
+        charge("j", currency="JPY"),
+        charge("r", amount=-100),
+        charge("q", amount=-200),
+    ]
+    result = group(rows, END)
+    assert tracks(result) == {("u", "v"), ("e",), ("l",)}
+    assert "legacy_unknown" in codes(next(c for c in result.groups if c.key == "l"))
+    assert tuple(row.id for row in result.credits) == ("q", "r")
+    assert result.excluded == (
+        Excluded("j", "unknown_currency"),
+        Excluded("m", "unknown_currency"),
+    )
+    assert result == group(list(reversed(rows)) + rows, END)
+
+
+def test_only_unique_entity_can_absorb_a_fallback_name_and_future_cannot_influence_it():
+    first = charge("a")
+    missing = charge("b", 2, merchant_id=None, merchant=None)
+    rival = charge("c", 3, merchant_id="rival")
+    result = group([first, missing], date(2026, 2, 1))
+    assert tracks(result) == {("a", "b")}
+    assert group([first, missing, rival], date(2026, 2, 1)) == result
+    later = group([first, missing, rival], END)
+    assert tracks(later) == {("a",), ("b",), ("c",)}
+    assert "ambiguous_merchant" in codes(next(c for c in later.groups if c.key == "b"))
+
+
+def test_processor_only_is_excluded_and_named_plans_stay_distinct():
+    rows = [charge("p", merchant="PayPal", descriptor="PAYPAL*")]
+    for month in (1, 2):
+        for service in ("audio", "video"):
+            rows.append(
+                charge(
+                    f"{service}{month}",
+                    month,
+                    merchant="PayPal",
+                    descriptor=f"PAYPAL*{service}",
+                )
+            )
+    result = group(rows, END)
+    assert tracks(result) == {("audio1", "audio2"), ("video1", "video2")}
+    assert result.excluded == (Excluded("p", "unspecific_merchant"),)
+    assert result.disputed_ids == ()
+    for candidate in result.groups:
+        assert "processor_payee" in codes(candidate)
+        assert "PAYPAL" not in repr((candidate.key, candidate.reasons))
+
+
+def test_payment_and_transfer_are_isolated_and_excluded_from_spend():
+    rows = [
+        charge("real"),
+        charge("transfer", category="TRANSFER_OUT"),
+        charge("card", category="LOAN_PAYMENTS_CREDIT_CARD_PAYMENT"),
+        charge("bank", 2, descriptor="ACH transfer to savings"),
+        charge("payment", amount=-1200, descriptor="Payment - thank you"),
+    ]
+    result = group(rows, END)
+    assert tracks(result) == {("real",), ("transfer", "bank"), ("card",)}
+    assert not result.credits
+    assert result.excluded == (
+        Excluded("bank", "transfer"),
+        Excluded("card", "card_payment"),
+        Excluded("payment", "card_payment"),
+        Excluded("transfer", "transfer"),
+    )
+
+
+def test_distinct_concurrent_amounts_and_no_duplicate_assignment():
+    rows = [charge(f"{m}-{a}", m, amount=a) for m in range(1, 4) for a in (800, 1500)]
+    result = group(rows, END)
+    assert tracks(result) == {
+        ("1-800", "2-800", "3-800"),
+        ("1-1500", "2-1500", "3-1500"),
+    }
+    assert all("concurrent_amounts" in codes(c) for c in result.groups)
+    assert result.disputed_ids == ()
+    assert result == group(rows[::-1], END)
+
+
+def test_equal_amount_two_distinct_monthly_phases():
+    rows = [charge(f"{m}-{d}", m, d) for m in range(1, 4) for d in (2, 23)]
+    result = group(rows, END)
+    assert tracks(result) == {("1-2", "2-2", "3-2"), ("1-23", "2-23", "3-23")}
+    assert all("concurrent_phases" in codes(c) for c in result.groups)
+
+
+@pytest.mark.parametrize(
+    "prices", [(100, 900, 900), (1900, 1900, 1000, 1000), (900, 900, 1300)]
+)
+def test_non_overlapping_steps_preserve_single_track(prices):
+    rows = [charge(str(i), i, amount=price) for i, price in enumerate(prices, 1)]
+    assert tracks(group(rows, END)) == {tuple(row.id for row in rows)}
+
+
+def test_duplicate_matches_are_symmetric_and_only_overlapping_payments_disputed():
+    rows = [
+        charge("a"),
+        charge("b", 2),
+        charge("c", 2, 3, card="B"),
+        charge("d", 3, card="B"),
+    ]
+    result = group(rows, END)
+    assert tracks(result) == {("a", "b"), ("c", "d")}
+    assert result.disputed_ids == ("b", "c")
+    for candidate in result.groups:
+        reason = next(r for r in candidate.reasons if r.code == "possible_duplicate")
+        assert set(dict(reason.facts)["keys"]) == {"a", "c"} - {candidate.key}
+
+
+def test_provisional_migration_allows_one_skipped_period_only():
+    first = [charge("a"), charge("b", 2)]
+    second = [charge("c", 4, card="B"), charge("d", 5, card="B")]
+    result = group(first + second, END)
+    assert tracks(result) == {("a", "b", "c", "d")}
+    assert "possible_card_change" in codes(result.groups[0])
+    assert not result.disputed_ids
+    for incompatible in (
+        [charge("c", 5, card="B"), charge("d", 6, card="B")],
+        [charge("c", 4, card="B", amount=3000), charge("d", 5, card="B", amount=3000)],
+        [charge("c", 4, card="B"), charge("d", 4, 8, card="B")],
+    ):
+        assert tracks(group(first + incompatible, END)) == {("a", "b"), ("c", "d")}
+
+
+def test_ambiguous_card_migration_does_not_choose_between_two_alternatives():
+    rows = [
+        charge("a"),
+        charge("b", 2),
+        charge("c", 3, card="B"),
+        charge("d", 3, card="C"),
+    ]
+    result = group(rows, END)
+    assert tracks(result) == {("a", "b"), ("c",), ("d",)}
+    assert result.disputed_ids == ("c", "d")
+
+
+def test_price_comparisons_are_exact_at_boundary():
+    assert compatible_price(500, 550)
+    assert not compatible_price(500, 551)
+    assert compatible_price(1100, 1045)
+    assert not compatible_price(1100, 1044)
+
+
+def test_fixed_first_and_fifteenth_phases_are_distinct_from_regular_fortnights():
+    fixed = [charge(f"{m}-{d}", m, d) for m in range(1, 5) for d in (1, 15)]
+    assert len(group(fixed, END).groups) == 2
+    fortnight = [
+        charge(str(i), posted_date=START + timedelta(days=14 * i)) for i in range(8)
+    ]
+    assert len(group(fortnight, END).groups) == 1
+
+
+def test_cross_card_overlap_stays_on_original_cards_when_posting_order_flips():
+    rows = [
+        charge("a", 1, 1),
+        charge("b", 1, 4, card="B"),
+        charge("c", 2, 1, card="B"),
+        charge("d", 2, 4),
+        charge("e", 3, 1),
+        charge("f", 3, 4, card="B"),
+    ]
+    result = group(rows, END)
+    assert tracks(result) == {("a", "d", "e"), ("b", "c", "f")}
+    assert result.disputed_ids == tuple("abcdef")
