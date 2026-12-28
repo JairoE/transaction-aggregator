@@ -10,7 +10,8 @@ from base64 import urlsafe_b64decode, urlsafe_b64encode
 from collections import deque
 from collections.abc import Callable, Iterable
 from contextlib import closing
-from dataclasses import dataclass
+from contextvars import ContextVar
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
 from http.client import (
@@ -22,6 +23,7 @@ from http.client import (
 from io import BufferedReader, RawIOBase
 from ipaddress import IPv6Address, ip_address
 from math import ceil
+from threading import Event
 from time import monotonic
 from typing import BinaryIO, Literal, Protocol
 from uuid import UUID
@@ -38,6 +40,18 @@ _MAX_INTERIM_RESPONSES = 8
 _MAX_STATUS_LINE_BYTES = 8192
 Outcome = Literal["accepted", "expired", "transient", "permanent", "unknown"]
 Payload = dict[str, str]
+
+
+@dataclass(frozen=True)
+class SendBudget:
+    """The worker's outer deadline includes executor queueing and DNS."""
+
+    deadline: float
+    remaining_ttl: Callable[[], int]
+    cancelled: Event = field(default_factory=Event)
+
+
+send_budget: ContextVar[SendBudget | None] = ContextVar("send_budget", default=None)
 
 
 @dataclass(frozen=True, repr=False)
@@ -324,9 +338,15 @@ class WebPushTransport:
         headers: dict[str, str],
         deadline: float,
     ) -> SendResult:
+        # A cancelled asyncio waiter cannot interrupt a running resolver.
+        # Check its signal before connecting, submitting or reading again.
+        budget = send_budget.get()
+        if budget is not None:
+            deadline = min(deadline, budget.deadline)
+
         def remaining() -> float:
             seconds = deadline - monotonic()
-            if seconds <= 0:
+            if seconds <= 0 or (budget is not None and budget.cancelled.is_set()):
                 raise TimeoutError
             return seconds
 
@@ -350,6 +370,12 @@ class WebPushTransport:
                 sock.connect((target.address, 443))
                 sock.settimeout(remaining())
                 connection.sock = context.wrap_socket(sock, server_hostname=target.host)
+                if budget is not None:
+                    # DNS and the TLS handshake consume part of the event TTL.
+                    ttl = budget.remaining_ttl()
+                    if ttl <= 0:
+                        raise TimeoutError
+                    headers["TTL"] = str(min(ttl, int(headers["TTL"])))
                 connection.sock.settimeout(remaining())
                 submitted = True
                 connection.request("POST", target.path, body, headers)
