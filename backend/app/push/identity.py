@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import os
+import re
 import stat
 from base64 import urlsafe_b64decode, urlsafe_b64encode
 from dataclasses import dataclass, field
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from cryptography.exceptions import UnsupportedAlgorithm
 from cryptography.hazmat.primitives import serialization
@@ -15,6 +17,8 @@ from email_validator import validate_email
 from pydantic import AnyHttpUrl
 
 from app.config import Settings
+
+_DNS_LABEL = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
 
 
 @dataclass(frozen=True)
@@ -70,11 +74,21 @@ def _valid_subject(value: str) -> bool:
     if value.startswith("mailto:"):
         address = value.removeprefix("mailto:")
         return validate_email(address, check_deliverability=False).normalized == address
-    return (
-        value.startswith("https://")
-        and "\\" not in value
-        and _https_url(AnyHttpUrl(value))
-    )
+    if not value.startswith("https://") or "\\" in value:
+        return False
+
+    # Check the literal authority before AnyHttpUrl can normalize it.
+    parts = urlsplit(value)
+    host = parts.hostname
+    if not host or parts.username is not None:
+        return False
+    if not parts.netloc.startswith("["):
+        name = host.removesuffix(".")
+        if len(name) > 253 or not all(
+            _DNS_LABEL.fullmatch(label) for label in name.split(".")
+        ):
+            return False
+    return _https_url(AnyHttpUrl(value))
 
 
 def load_identity(settings: Settings) -> VapidIdentity | None:
@@ -100,15 +114,17 @@ def load_identity(settings: Settings) -> VapidIdentity | None:
         }:
             return None
         token_key = settings.token_encryption_key.get_secret_value()
+        token_key_bytes = urlsafe_b64decode(token_key + "=" * (-len(token_key) % 4))
         app_secret = settings.application_secret.get_secret_value()
         if (
-            raw == urlsafe_b64decode(token_key + "=" * (-len(token_key) % 4))
+            raw == token_key_bytes
             or raw == app_secret.encode()
             or encoded.rstrip("=") == app_secret.rstrip("=")
         ):
             return None
         private_key = _read_key(path)
-        if raw == private_key.private_numbers().private_value.to_bytes(32, "big"):
+        scalar = private_key.private_numbers().private_value.to_bytes(32, "big")
+        if scalar in (raw, token_key_bytes):
             return None
         return VapidIdentity(private_key, subject, settings.push_vapid_version)
     except (ValueError, OSError, TypeError, UnsupportedAlgorithm):

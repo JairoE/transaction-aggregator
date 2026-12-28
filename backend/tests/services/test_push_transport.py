@@ -302,8 +302,13 @@ def test_classification(status, outcome):
     "value,delay",
     [
         ("Sun, 01 Feb 2026 00:03:00 GMT", 180),
+        ("Sun Feb  1 00:03:00 2026", 180),
+        ("Sun, 01 Feb 2026 00:03:00", None),
         ("-1", None),
         ("invalid", None),
+        ("00000000001", 1),
+        ("0" * 5000 + "1", 1),
+        ("0" * 5000, 0),
         ("9" * 5000, 86400),
     ],
 )

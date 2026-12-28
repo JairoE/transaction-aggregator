@@ -92,6 +92,11 @@ def test_simulation_never_selects_provider(mode, configured):
         ("push_vapid_subject", "mailto:not-an-address"),
         ("push_vapid_subject", "mailto:owner@example.com\nInjected: x"),
         ("push_vapid_subject", "https://user:password@example.com"),
+        ("push_vapid_subject", "https://@example.com"),
+        ("push_vapid_subject", "https:////example.com"),
+        ("push_vapid_subject", "https://.."),
+        ("push_vapid_subject", "https://support..example.com"),
+        ("push_vapid_subject", "https://%65xample.com"),
         ("public_base_url", "http://app.example.com"),
         ("public_base_url", "https://localhost"),
         ("public_base_url", "https://app.example.com/subdir"),
@@ -105,6 +110,14 @@ def test_unavailable_push_does_not_disable_banking(configured, key, value):
     settings = Settings(**configured)
     assert settings.plaid_host_environment == "sandbox"
     assert build_transport(settings) is None
+
+
+def test_https_contact_preserves_the_configured_subject(configured):
+    subject = "https://Support.Example.com:8443/contact"
+    configured["push_vapid_subject"] = subject
+    identity = load_identity(Settings(**configured))
+    assert identity is not None
+    assert identity.subject == subject
 
 
 @pytest.mark.parametrize(
@@ -124,10 +137,11 @@ def test_plaid_key_cannot_be_reused_even_without_padding(
     assert load_identity(Settings(**configured)) is None
 
 
-def test_vapid_key_cannot_be_used_for_storage(configured):
+@pytest.mark.parametrize("setting", ["push_encryption_key", "token_encryption_key"])
+def test_vapid_key_cannot_be_used_for_encryption(configured, setting):
     key = write_key(configured["push_vapid_private_key_file"], ec.SECP256R1())
     raw = key.private_numbers().private_value.to_bytes(32, "big")
-    configured["push_encryption_key"] = urlsafe_b64encode(raw).decode()
+    configured[setting] = urlsafe_b64encode(raw).decode().rstrip("=")
     assert load_identity(Settings(**configured)) is None
 
 

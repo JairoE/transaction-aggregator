@@ -87,6 +87,12 @@ _ENDPOINT = re.compile(
     r")(?P<path>(?:/[a-zA-Z0-9._~:-]+)+)"
 )
 
+_ASCTIME_HTTP_DATE = re.compile(
+    r"(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun) "
+    r"(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) "
+    r"(?: [1-9]|[0-9]{2}) [0-9]{2}:[0-9]{2}:[0-9]{2} [0-9]{4}"
+)
+
 
 def _decode(value: str, size: int) -> bytes:
     if not isinstance(value, str) or len(value) != (size * 8 + 5) // 6:
@@ -158,9 +164,15 @@ def _retry_delay(value: str | None, now: datetime) -> int | None:
     value = value.strip()
     # Never schedule another attempt beyond the longest possible lifetime.
     if re.fullmatch(r"[0-9]+", value):
-        return min(int(value) if len(value) <= 10 else 86400, 86400)
+        seconds = value.lstrip("0") or "0"
+        return min(int(seconds), 86400) if len(seconds) <= 10 else 86400
     try:
         when = parsedate_to_datetime(value)
+        if when.tzinfo is None:
+            if not _ASCTIME_HTTP_DATE.fullmatch(value):
+                return None
+            # HTTP's legacy asctime format implies UTC.
+            when = when.replace(tzinfo=UTC)
         return max(0, min(ceil((when - now).total_seconds()), 86400))
     except (ValueError, OverflowError, TypeError):
         return None
