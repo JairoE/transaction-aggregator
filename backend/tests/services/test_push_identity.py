@@ -7,9 +7,11 @@ from pathlib import Path
 import pytest
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import ec
+from httpx import ASGITransport, AsyncClient
 from pydantic import ValidationError
 
-from app.config import Settings
+from app.config import Settings, get_settings
+from app.main import create_app
 from app.push.identity import load_identity
 from app.push.transport import RecordingTransport, WebPushTransport, build_transport
 
@@ -97,6 +99,16 @@ def test_simulation_never_selects_provider(mode, configured):
         ("push_vapid_subject", "https://.."),
         ("push_vapid_subject", "https://support..example.com"),
         ("push_vapid_subject", "https://%65xample.com"),
+        ("push_vapid_subject", "https://example.com:"),
+        ("push_vapid_subject", "https://example.com/contact%GG"),
+        ("push_vapid_subject", "https://example.com/contact%"),
+        ("push_vapid_subject", "https://example.com/contact%2"),
+        ("push_vapid_subject", "https://example.com/contact{us}"),
+        ("push_vapid_subject", "https://example.com/contact[us]"),
+        ("push_vapid_subject", "https://example.com/contact?"),
+        ("push_vapid_subject", "https://example.com/contact#"),
+        ("push_vapid_subject", "mailto:owner%GG@example.com"),
+        ("push_vapid_subject", "mailto:owner{tag}@example.com"),
         ("public_base_url", "http://app.example.com"),
         ("public_base_url", "https://localhost"),
         ("public_base_url", "https://app.example.com/subdir"),
@@ -112,12 +124,64 @@ def test_unavailable_push_does_not_disable_banking(configured, key, value):
     assert build_transport(settings) is None
 
 
-def test_https_contact_preserves_the_configured_subject(configured):
-    subject = "https://Support.Example.com:8443/contact"
+@pytest.mark.parametrize(
+    "subject",
+    [
+        "https://Support.Example.com:8443/contact%20us/a:b@c;d",
+        "https://support.example.com",
+        "https://[2001:db8::1]:8443/contact",
+        "mailto:owner+alerts@example.com",
+        "mailto:owner%25tag@example.com",
+    ],
+)
+def test_valid_contact_preserves_the_configured_subject(configured, subject):
     configured["push_vapid_subject"] = subject
     identity = load_identity(Settings(**configured))
     assert identity is not None
     assert identity.subject == subject
+
+
+@pytest.mark.parametrize("blank", ["", " \t"])
+async def test_blank_push_settings_allow_app_startup(
+    settings_env, migrated_sqlite_path, monkeypatch, blank
+):
+    monkeypatch.setenv("DATABASE_URL", f"sqlite+aiosqlite:///{migrated_sqlite_path}")
+    for name in (
+        "PUSH_ENABLED",
+        "PUSH_VAPID_PRIVATE_KEY_FILE",
+        "PUSH_VAPID_SUBJECT",
+        "PUSH_VAPID_VERSION",
+        "PUSH_ENCRYPTION_KEY",
+        "PUSH_ENCRYPTION_KEY_VERSION",
+    ):
+        monkeypatch.setenv(name, blank)
+
+    get_settings.cache_clear()
+    try:
+        app = create_app()
+        async with (
+            app.router.lifespan_context(app),
+            AsyncClient(
+                transport=ASGITransport(app=app), base_url="http://127.0.0.1:8000"
+            ) as client,
+        ):
+            assert (await client.get("/api/health")).status_code == 200
+        settings = app.state.settings
+        assert settings.push_enabled is False
+        assert settings.push_vapid_private_key_file is None
+        assert settings.push_vapid_subject is None
+        assert settings.push_vapid_version == 1
+        assert settings.push_encryption_key is None
+        assert settings.push_encryption_key_version == 1
+        assert build_transport(settings) is None
+    finally:
+        get_settings.cache_clear()
+
+
+def test_blank_non_push_setting_still_fails_validation(configured, monkeypatch):
+    monkeypatch.setenv("TOKEN_ENCRYPTION_KEY_VERSION", "")
+    with pytest.raises(ValidationError, match="token_encryption_key_version"):
+        Settings(**configured)
 
 
 @pytest.mark.parametrize(

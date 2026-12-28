@@ -253,6 +253,79 @@ def test_provider_redirect_is_never_followed(sender, subscription, wire, status)
 
 
 @pytest.mark.parametrize(
+    "final_status,expected",
+    [
+        (201, SendResult("accepted", 201)),
+        (410, SendResult("expired", 410)),
+        (429, SendResult("transient", 429, 123)),
+        (307, SendResult("permanent", 307)),
+    ],
+)
+def test_informational_responses_use_the_final_status(
+    sender, subscription, wire, final_status, expected
+):
+    dns, sock, tls = wire
+    tls.makefile.return_value = io.BytesIO(
+        b"HTTP/1.1 100 Continue\r\n\r\n"
+        b"HTTP/1.1 103 Early Hints\r\nRetry-After: 999\r\n\r\n"
+        b"HTTP/1.1 102 Processing\r\n\r\n"
+        + f"HTTP/1.1 {final_status} Final\r\n".encode()
+        + b"Retry-After: 123\r\nLocation: https://evil.example/x\r\n\r\n"
+    )
+    assert sender.send(subscription, TEST, 60) == expected
+    assert dns.call_count == sock.connect.call_count == tls.makefile.call_count == 1
+
+
+@pytest.mark.parametrize(
+    "response",
+    [
+        pytest.param(b"HTTP/1.1 103 Early Hints\r\n\r\n", id="eof-after-interim"),
+        pytest.param(
+            b"HTTP/1.1 103 Early Hints\r\n\r\nHTTP/1.1 201 Created\r\n",
+            id="incomplete-final-headers",
+        ),
+        pytest.param(
+            b"HTTP/1.1 101 Switching Protocols\r\n\r\nHTTP/1.1 201 Created\r\n\r\n",
+            id="protocol-switch",
+        ),
+        pytest.param(
+            b"HTTP/1.1 100 Continue\r\n\r\n" * 9 + b"HTTP/1.1 201 Created\r\n\r\n",
+            id="interim-limit",
+        ),
+    ],
+)
+def test_missing_final_response_is_unknown(sender, subscription, wire, response):
+    dns, sock, tls = wire
+    tls.makefile.return_value = io.BytesIO(response)
+    assert sender.send(subscription, TEST, 60) == SendResult("unknown")
+    assert dns.call_count == sock.connect.call_count == tls.makefile.call_count == 1
+
+
+def test_interim_response_does_not_reset_the_read_deadline(
+    sender, subscription, wire, monkeypatch
+):
+    clock = Mock(return_value=0)
+    monkeypatch.setattr("app.push.transport.monotonic", clock)
+
+    interim = b"HTTP/1.1 103 Early Hints\r\n\r\n"
+    final = b"HTTP/1.1 201 Created\r\n\r\n"
+
+    class DelayedFinal(io.BytesIO):
+        def readinto(self, buffer):
+            # Model an interim response that arrives just before expiry,
+            # followed by a final response that requires a separate read.
+            if self.tell() == 0:
+                result = super().readinto(memoryview(buffer)[: len(interim)])
+                clock.return_value = 16
+                return result
+            pytest.fail("Final response read after the shared deadline")
+
+    wire[2].makefile.return_value = DelayedFinal(interim + final)
+
+    assert sender.send(subscription, TEST, 60) == SendResult("unknown")
+
+
+@pytest.mark.parametrize(
     "stage,outcome",
     [
         ("dns", "transient"),

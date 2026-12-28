@@ -6,7 +6,14 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Literal
 
-from pydantic import AnyHttpUrl, Field, SecretStr, model_validator
+from pydantic import (
+    AnyHttpUrl,
+    Field,
+    SecretStr,
+    ValidationInfo,
+    field_validator,
+    model_validator,
+)
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 Environment = Literal["test", "demo", "sandbox", "production"]
@@ -50,6 +57,23 @@ class Settings(BaseSettings):
     push_vapid_version: int = Field(default=1, ge=1)
     push_encryption_key: SecretStr | None = None
     push_encryption_key_version: int = Field(default=1, ge=1)
+
+    @field_validator(
+        "push_enabled",
+        "push_vapid_private_key_file",
+        "push_vapid_subject",
+        "push_vapid_version",
+        "push_encryption_key",
+        "push_encryption_key_version",
+        mode="before",
+    )
+    @classmethod
+    def _default_blank_push_settings(
+        cls, value: object, info: ValidationInfo
+    ) -> object:
+        if isinstance(value, str) and not value.strip():
+            return cls.model_fields[info.field_name].default
+        return value
 
     @model_validator(mode="after")
     def _validate(self) -> Settings:

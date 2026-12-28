@@ -13,11 +13,17 @@ from contextlib import closing
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
-from http.client import HTTPSConnection
+from http.client import (
+    HTTPException,
+    HTTPSConnection,
+    RemoteDisconnected,
+    parse_headers,
+)
+from io import BufferedReader, RawIOBase
 from ipaddress import IPv6Address, ip_address
 from math import ceil
 from time import monotonic
-from typing import Literal, Protocol
+from typing import BinaryIO, Literal, Protocol
 from uuid import UUID
 
 import jwt
@@ -28,6 +34,8 @@ from app.config import Settings
 from app.push.identity import VapidIdentity, load_identity
 
 PROVIDER_TIMEOUT_SECONDS = 15
+_MAX_INTERIM_RESPONSES = 8
+_MAX_STATUS_LINE_BYTES = 8192
 Outcome = Literal["accepted", "expired", "transient", "permanent", "unknown"]
 Payload = dict[str, str]
 
@@ -86,6 +94,8 @@ _ENDPOINT = re.compile(
     r"|fcm\.googleapis\.com|updates\.push\.services\.mozilla\.com"
     r")(?P<path>(?:/[a-zA-Z0-9._~:-]+)+)"
 )
+
+_STATUS_LINE = re.compile(rb"HTTP/1\.[01] ([1-5][0-9]{2})(?: [^\r\n]*)?\r?\n")
 
 _ASCTIME_HTTP_DATE = re.compile(
     r"(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun) "
@@ -190,6 +200,52 @@ def classify_response(
     return SendResult("permanent", status)
 
 
+class _ResponseStream(RawIOBase):
+    """Apply the original deadline to each read from the pinned TLS socket."""
+
+    def __init__(
+        self,
+        raw: BinaryIO,
+        sock: ssl.SSLSocket,
+        remaining: Callable[[], float],
+    ) -> None:
+        super().__init__()
+        self.raw = raw
+        self.sock = sock
+        self.remaining = remaining
+
+    def readable(self) -> bool:
+        return True
+
+    def readinto(self, buffer: memoryview) -> int:
+        self.sock.settimeout(self.remaining())
+        size = self.raw.readinto(buffer)
+        if not size:
+            # The response body is never read. EOF here means incomplete headers.
+            raise RemoteDisconnected
+        return size
+
+
+def _read_final_response(
+    stream: BufferedReader, now: Callable[[], datetime]
+) -> SendResult:
+    # http.client's response parser skips only 100. Keep one buffered stream
+    # across all header blocks so a read-ahead cannot discard the final response.
+    for _ in range(_MAX_INTERIM_RESPONSES + 1):
+        line = stream.readline(_MAX_STATUS_LINE_BYTES + 1)
+        status_line = _STATUS_LINE.fullmatch(line)
+        if not status_line or len(line) > _MAX_STATUS_LINE_BYTES:
+            raise HTTPException("Invalid push provider status")
+        status = int(status_line[1])
+        if status == 101:
+            # A protocol switch ends HTTP framing without a final acknowledgement.
+            return SendResult("unknown")
+        headers = parse_headers(stream)
+        if status >= 200:
+            return classify_response(status, headers.get("Retry-After"), now())
+    return SendResult("unknown")
+
+
 class WebPushTransport:
     simulated = False
 
@@ -272,13 +328,15 @@ class WebPushTransport:
                 connection.sock.settimeout(remaining())
                 submitted = True
                 connection.request("POST", target.path, body, headers)
-                connection.sock.settimeout(remaining())
-                with connection.getresponse() as response:
-                    return classify_response(
-                        response.status,
-                        response.getheader("Retry-After"),
-                        self.now(),
-                    )
+                with (
+                    connection.sock.makefile("rb", buffering=0) as raw,
+                    BufferedReader(
+                        _ResponseStream(raw, connection.sock, remaining)
+                    ) as response,
+                ):
+                    result = _read_final_response(response, self.now)
+                    remaining()
+                    return result
         except Exception:
             # Once POST starts, a lost acknowledgement must never cause replay.
             return SendResult("unknown" if submitted else "transient")

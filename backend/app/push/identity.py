@@ -8,7 +8,7 @@ import stat
 from base64 import urlsafe_b64decode, urlsafe_b64encode
 from dataclasses import dataclass, field
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 
 from cryptography.exceptions import UnsupportedAlgorithm
 from cryptography.hazmat.primitives import serialization
@@ -19,6 +19,9 @@ from pydantic import AnyHttpUrl
 from app.config import Settings
 
 _DNS_LABEL = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
+_HTTPS_AUTHORITY = re.compile(r"(?:[A-Za-z0-9.-]+|\[[A-Fa-f0-9:.]+\])(?::[0-9]+)?")
+_HTTPS_PATH = re.compile(r"(?:[A-Za-z0-9._~!$&'()*+,;=:@/-]|%[0-9A-Fa-f]{2})*")
+_MAILTO_ADDRESS = re.compile(r"(?:[A-Za-z0-9._~!$'()*+,;:@-]|%[0-9A-Fa-f]{2})+")
 
 
 @dataclass(frozen=True)
@@ -73,14 +76,21 @@ def _valid_subject(value: str) -> bool:
         return False
     if value.startswith("mailto:"):
         address = value.removeprefix("mailto:")
-        return validate_email(address, check_deliverability=False).normalized == address
+        if address.count("@") != 1 or not _MAILTO_ADDRESS.fullmatch(address):
+            return False
+        decoded = unquote(address, errors="strict")
+        return validate_email(decoded, check_deliverability=False).normalized == decoded
     if not value.startswith("https://") or "\\" in value:
         return False
 
-    # Check the literal authority before AnyHttpUrl can normalize it.
+    # Validate the authority and escaped path as written before URL normalization.
     parts = urlsplit(value)
     host = parts.hostname
-    if not host or parts.username is not None:
+    if (
+        not host
+        or not _HTTPS_AUTHORITY.fullmatch(parts.netloc)
+        or not _HTTPS_PATH.fullmatch(parts.path)
+    ):
         return False
     if not parts.netloc.startswith("["):
         name = host.removesuffix(".")
