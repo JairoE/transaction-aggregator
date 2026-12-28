@@ -604,4 +604,5 @@ __all__ = [
 ]
 
 # Register feature tables after Base and the legacy models are defined.
+from app.push import models as _push_models  # noqa: E402,F401
 from app.subscriptions import models as _subscription_models  # noqa: E402,F401
