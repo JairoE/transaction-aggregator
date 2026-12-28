@@ -385,3 +385,51 @@ def test_bank_instruction_can_end_in_administrative_fields(instruction, kind):
 def test_processor_metadata_alone_cannot_pass_a_decision(label):
     old = replace(ROW, merchant="PayPal", descriptor=f"PAYPAL * {label}")
     assert replacement_pairs([old], [replace(old, id="b")]) == ()
+
+
+@pytest.mark.parametrize("entity", [None, "shared"])
+@pytest.mark.parametrize("code", ["00123", "PRO", "V3.04", "7/A_01"])
+def test_correction_requires_the_whole_signature_across_fields(entity, code):
+    old = replace(
+        ROW,
+        merchant_id=entity,
+        merchant="Shop Tier 2",
+        descriptor=f"SQ*Shop Plan ID {code}-01",
+    )
+    new = replace(
+        old,
+        id="b",
+        merchant=f"SQ*Shop Plan Code {code}-01 Tier No. 2",
+        descriptor="SQ*Shop",
+    )
+    assert replacement_pairs([old], [new]) == (("a", "b"),)
+    assert replacement_pairs([new], [old]) == (("b", "a"),)
+    assert replacement_pairs([old], [new, replace(new, id="c")]) == ()
+    for different in (
+        replace(new, merchant=f"Shop Tier 2 Plan ID {code}-02"),
+        replace(new, descriptor="SQ*Shop Tier 3"),
+        replace(new, merchant="Shop Tier 2"),
+        replace(new, descriptor="SQ*Another"),
+    ):
+        assert replacement_pairs([old], [different]) == ()
+        assert replacement_pairs([different], [old]) == ()
+
+
+@pytest.mark.parametrize(
+    ("first", "second"),
+    [
+        ("12345-01", "12345-02"),
+        ("PRO-01", "PRO-02"),
+        ("A:3+X", "A:3+Y"),
+        ("A-1", "A/1"),
+    ],
+)
+def test_same_entity_cannot_override_distinct_compound_plans(first, second):
+    old = replace(ROW, descriptor=f"Shop Plan ID {first}")
+    other = replace(ROW, id="b", descriptor=f"Shop Plan ID {second}")
+    assert replacement_pairs([old], [other]) == ()
+
+
+def test_no_correction_between_anonymous_plan_labels():
+    anonymous = replace(ROW, merchant="PayPal", descriptor="PAYPAL * Plan ID 12345")
+    assert replacement_pairs([anonymous], [replace(anonymous, id="b")]) == ()

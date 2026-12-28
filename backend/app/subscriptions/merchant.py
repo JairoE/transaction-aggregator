@@ -22,9 +22,18 @@ _PROCESSOR = re.compile(
     r"(?:,?\s+(?:inc|incorporated|corp|corporation|llc|ltd|limited)\.?)?"
     r"(?:\s*[*:/#-]+\s*|$)"
 )
+# A bare marker binds a digit-led token. Number qualifiers need a digit,
+# preserving names like "Plan Number Nine". ID, identifier and code also
+# permit alphabetic IDs. Read one token with alphanumeric endpoints, bounded
+# by whitespace, list separators or brackets. Retain all internal punctuation
+# verbatim rather than guessing whether an unfamiliar component is disposable.
+_TOKEN_CHAR = r"[^\s,;|()\[\]{}]"
 _PLAN = re.compile(
     r"(?:\b|(?<=_))(plan|tier|package)[\W_]*"
-    r"(?:(?:id|identifier|number|no|num|nbr|code)[\W_]*)?(\d+)(?=\b|_)"
+    r"(?:(?:identifier|id|code)(?=[\W_]|\d)[\W_]*"
+    rf"|(?:number|no|num|nbr)(?=[\W_]|\d)[\W_]*(?={_TOKEN_CHAR}*\d)"
+    r"|(?=\d))"
+    rf"([^\W_](?:{_TOKEN_CHAR}*[^\W_])?)"
 )
 # ACH entry classes and bank reference fields can follow either instruction.
 # Require a numeric component in the reference and consume only complete suffixes.
@@ -53,11 +62,8 @@ def _specific_payee(name: str) -> str:
     return name
 
 
-def _clean(value: str | None) -> str:
-    text = " ".join(unicodedata.normalize("NFKC", value or "").casefold().split())
-    # Canonicalize marked numbers first. A slash or hash may introduce either
-    # a plan number or an unrelated order reference.
-    return _SUFFIX.sub("", _PLAN.sub(r"\1 \2", text))
+def _fold(value: str | None) -> str:
+    return " ".join(unicodedata.normalize("NFKC", value or "").casefold().split())
 
 
 def _words(text: str) -> str:
@@ -67,11 +73,20 @@ def _words(text: str) -> str:
 
 
 def normalize(value: str | None) -> str:
-    return _words(_clean(value))
+    # Classification still needs the full description, including plan text.
+    text = _PLAN.sub(r"\1 \2", _fold(value))
+    return _words(_SUFFIX.sub("", text))
 
 
-def _payee(value: str | None) -> tuple[bool, str]:
-    text = _clean(value)
+def _payee(value: str | None, plans: set[str]) -> tuple[bool, str]:
+    """Collect labels before deciding whether this field supplies a payee."""
+
+    def collect(match: re.Match[str]) -> str:
+        plans.add(f"{match[1]} {match[2]}")
+        return " "
+
+    text = _PLAN.sub(collect, _fold(value)).strip()
+    text = _SUFFIX.sub("", text)
     prefix = _PROCESSOR.match(text)
     name = _words(text[prefix.end() :] if prefix else text)
     if not any(c.isalpha() for c in name):
@@ -98,16 +113,13 @@ class Merchant:
     def named_key(self) -> tuple[str | None, str, str]:
         return self.entity_id, self.name, self.plan
 
-    @property
-    def service(self) -> str:
-        """Compare payees across missing plan labels for duplicate review only."""
-        return " ".join(_PLAN.sub(" ", self.name).split()) or self.name
-
 
 def identify(row: Evidence) -> Merchant | None:
     """Return None for an anonymous processor, even when it has an entity ID."""
-    merchant_processor, merchant = _payee(row.merchant)
-    descriptor_processor, descriptor = _payee(row.descriptor)
+    # Repeated labels across fields are echoes. Keep every distinct value.
+    plans: set[str] = set()
+    merchant_processor, merchant = _payee(row.merchant, plans)
+    descriptor_processor, descriptor = _payee(row.descriptor, plans)
     processor = merchant_processor or descriptor_processor
     if processor:
         # Either field can supply the payee, even when the other is only a
@@ -123,9 +135,9 @@ def identify(row: Evidence) -> Merchant | None:
     explicit_payee = descriptor if descriptor_processor else ""
     name = explicit_payee or merchant or descriptor
     submerchant = ""
+    if not name and (processor or plans):
+        return None
     if processor:
-        if not name:
-            return None
         submerchant = name
         basis = "processor_payee"
     elif entity:
@@ -134,6 +146,4 @@ def identify(row: Evidence) -> Merchant | None:
         basis = "merchant" if merchant else "descriptor"
     else:
         return None
-    # A shared tier or an echoed plan must not mask a second, distinct ID.
-    plans = {m[0] for text in (merchant, descriptor) for m in _PLAN.finditer(text)}
     return Merchant(entity, name, submerchant, " ".join(sorted(plans)), basis)

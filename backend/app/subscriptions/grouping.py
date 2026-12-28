@@ -18,7 +18,7 @@ from app.reporting.domain import Evidence, Reason
 from .eligibility import Excluded, currency_bucket, eligible, non_spend_kind
 from .merchant import Merchant, identify
 
-GROUPING_VERSION = "6"
+GROUPING_VERSION = "7"
 
 
 @dataclass(frozen=True, slots=True)
@@ -242,7 +242,7 @@ def _nearby_pairs(
     for j, second in indexed:
         merchant = names[second.id]
         labeled = bool(merchant.plan)
-        service = merchant.service if processor else ""
+        service = merchant.name if processor else ""
         day = second.posted_date.toordinal()
         for delta in range(8):
             same = exact.get((day - delta, partitions[j]), ())
@@ -381,7 +381,7 @@ def group(rows: Sequence[Evidence], as_of: date) -> Grouping:
         ambiguous = not entity and len(options) > 1
         if not entity and len(options) == 1:
             entity = next(iter(options))
-        key = entity, "" if entity else merchant.service
+        key = entity, "" if entity else merchant.name
         buckets[bucket, key, kind, ambiguous].append(row)
 
     groups = []

@@ -182,7 +182,7 @@ def test_number_labels_are_canonical_in_both_fields(label, expected):
     assert normalize(raw) == canonical
     named = identify(replace(ROW, merchant=raw, descriptor=canonical))
     paid = identify(replace(ROW, merchant="PayPal", descriptor=f"PAYPAL*{raw}"))
-    assert named.key == paid.key == (None, canonical, f"{expected} 012345")
+    assert named.key == paid.key == (None, "studio", f"{expected} 012345")
     assert normalize("Studio Plan Number Nine 365") == "studio plan number nine 365"
 
 
@@ -208,3 +208,39 @@ def test_processor_card_or_rail_label_cannot_identify_a_payee(label):
     assert identify(replace(row, descriptor=f"PAYPAL * {label} Studio")).name.endswith(
         "studio"
     )
+
+
+@pytest.mark.parametrize("entity", [None, "processor"])
+@pytest.mark.parametrize("name", ["Café 365", "मुंबई संगीत"])
+def test_payee_key_is_invariant_under_plan_placement_and_order(entity, name):
+    row = replace(ROW, merchant_id=entity)
+    first, second = "Plan Code PRO-01", "Tier No. 002"
+    # Move either or both markers, echo them and vary their order independently
+    # of which field carries the processor prefix and the specific payee.
+    for merchant, descriptor in (
+        (name, f"SQ*{name} {first} {second}"),
+        (f"{name} {second} {first}", f"SQ*{name}"),
+        (f"SQ*{name} {first}", f"SQ*{name} {second}"),
+        (f"SQ*{second} {name}", first),
+        (f"{first} {second}", f"SQ*{name}"),
+        (f"SQ*{name} {first} {second}", f"{second} {first}"),
+        (f"{name} Tier 002", f"Plan ID pro-01 {name}"),
+    ):
+        identity = identify(replace(row, merchant=merchant, descriptor=descriptor))
+        assert identity is not None
+        assert identity.named_key == (entity, normalize(name), "plan pro-01 tier 002")
+
+
+@pytest.mark.parametrize("label", ["Plan ID 12345", "Tier Code A-1", "Package 002"])
+@pytest.mark.parametrize("entity", [None, "processor"])
+def test_plan_is_never_itself_a_processor_payee(label, entity):
+    row = replace(
+        ROW, merchant_id=entity, merchant="PayPal", descriptor=f"PAYPAL*{label}"
+    )
+    assert identify(row) is None
+    assert identify(replace(row, merchant=f"SQ*Online Payment {label}")) is None
+    named = identify(replace(row, merchant="Studio"))
+    assert named == identify(replace(row, merchant=f"SQ*Studio {label}", descriptor=""))
+    assert named.name == "studio"
+    conflict = replace(row, merchant="SQ*Books", descriptor=f"SQ*Studio {label}")
+    assert identify(conflict) is None

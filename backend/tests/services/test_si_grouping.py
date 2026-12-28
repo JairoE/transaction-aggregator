@@ -556,3 +556,34 @@ def test_another_plan_cannot_supply_a_missing_link_to_a_processor_payee():
     result = group(rows, END)
     assert tracks(result) == {("a",), ("b",), ("c",), ("d",)}
     assert not result.disputed_ids
+
+
+@pytest.mark.parametrize("entity", ["shared", None])
+def test_plan_moves_between_fields_without_splitting_or_bridging_payees(entity):
+    rows = []
+    for payee, code in (("Music", "X-01"), ("Music", "X-02"), ("Books", "X-01")):
+        for month in range(1, 7):
+            plan = f"Plan ID {code}"
+            merchant, descriptor = (
+                (payee, f"SQ*{payee} Tier 2 {plan}")
+                if month % 2
+                else (f"SQ*{payee} {plan}", f"SQ*{payee} Tier No. 2")
+            )
+            rows.append(
+                charge(
+                    f"{payee}-{code}-{month}",
+                    month,
+                    merchant=merchant,
+                    descriptor=descriptor,
+                    merchant_id=entity if month < 4 else None,
+                )
+            )
+    rows.append(charge("anonymous", merchant="SQ", descriptor="SQ*Plan ID X-01"))
+    result = group(rows, END)
+    assert tracks(result) == {
+        tuple(f"{key}-{month}" for month in range(1, 7))
+        for key in ("Music-X-01", "Music-X-02", "Books-X-01")
+    }
+    assert result.excluded == (Excluded("anonymous", "unspecific_merchant"),)
+    assert not result.disputed_ids
+    assert result == group(rows[::-1] + rows[:3], END)
