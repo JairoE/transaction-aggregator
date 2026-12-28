@@ -646,3 +646,19 @@ def test_cross_plan_name_never_selects_between_entities_or_merges_aliases():
     ambiguous = group([first, missing, rival], END)
     assert tracks(ambiguous) == {("a",), ("b",), ("d",)}
     assert not ambiguous.disputed_ids
+
+
+@pytest.mark.parametrize("entity", [None, "shared"])
+def test_only_named_processor_charges_can_join_a_track(entity):
+    rows = [
+        charge("a", merchant="PayPal", descriptor="PAYPAL*AUTOPAY"),
+        charge("b", 2, merchant="SQ*PPD ID AB1234", descriptor="SQ"),
+        charge("c", 3, merchant="SQ*PAYPAL POS 12345", descriptor="Online Payment"),
+        charge("d", 4, merchant="Studio", descriptor="PAYPAL*AUTOPAY"),
+        charge("e", 5, merchant="SQ*PAYPAL*Studio", descriptor="SQ"),
+    ]
+    result = group([replace(row, merchant_id=entity) for row in rows], END)
+    assert tracks(result) == {("d", "e")}
+    assert result.excluded == tuple(
+        Excluded(key, "unspecific_merchant") for key in "abc"
+    )

@@ -9,20 +9,24 @@ from dataclasses import dataclass
 from app.reporting.domain import Evidence
 
 # Do not remove bare numbers, including product names and plan numbers.
-_SUFFIX = re.compile(
+_TRANSACTION_FIELD = (
     r"(?:(?<!\S)(?:pos|terminal|term|order|ord|txn|transaction|ref|reference)"
     r"(?=[\s:#\d-])(?:\s+(?:id|no\.?|number))?\s*(?::\s*)?[#-]?\s*"
     r"(?=[\w-]*\d)[\w-]+"
-    r"|\s*/\s*\d{4,}|(?<!\S)#\d{5,})\s*$"
+    r"|\s*/\s*\d{4,}|(?<!\S)#\d{5,})"
 )
-_PROCESSOR = re.compile(
-    r"^(?:pay\s*pal|pp|stripe|sq|square|tst|toast|shopify|shop pay|"
+_SUFFIX = re.compile(rf"{_TRANSACTION_FIELD}\s*$")
+_PROCESSOR_NAME = (
+    r"(?:pay\s*pal|pp|stripe|sq|square|tst|toast|shopify|shop pay|"
     r"amazon pay|apple pay|apple\.com/bill|google pay|google|venmo|"
-    r"cash app|[\w-]+ pay)"
+    # Do not split "Pay Pal" across a preceding field and a leftover "Pal".
+    r"cash app|[\w-]+ pay(?!\s+pal\b))"
     r"(?:\s+holdings?)?"
     r"(?:,?\s+(?:inc|incorporated|corp|corporation|llc|ltd|limited)\.?)?"
-    r"(?:\s*[*:/#-]+\s*|$)"
 )
+_PROCESSOR = re.compile(rf"{_PROCESSOR_NAME}(?:\s*[*:/#-]+\s*|$)")
+_PROCESSOR_LABEL = re.compile(rf"(?<!\w){_PROCESSOR_NAME}(?!\w)(?:\s*[*:/#-]+)?")
+_TRANSACTION_LABEL = re.compile(rf"{_TRANSACTION_FIELD}(?!\w)")
 # A bare marker binds a digit-led token. Number qualifiers need a digit,
 # preserving names like "Plan Number Nine". ID, identifier and code also
 # permit alphabetic IDs. Read one token with alphanumeric endpoints, bounded
@@ -40,14 +44,15 @@ _PLAN = re.compile(
 )
 # ACH entry classes and bank reference fields can follow either instruction.
 # Require a numeric component in the reference and consume only complete suffixes.
-_BANK_METADATA = re.compile(
-    r"(?: (?:auto ?(?:pay|pmt)|(?:web|ppd|ccd|tel|trace|company|ref|reference)"
-    r"(?: (?:id|no|number))? [a-z]*\d[a-z0-9]*))+$"
+_BANK_FIELD = (
+    r"(?:auto ?(?:pay|pmt)|(?:web|ppd|ccd|tel|trace|company|ref|reference)"
+    r"(?: (?:id|no|number))? [a-z]*\d[a-z0-9]*)"
 )
+_BANK_METADATA = re.compile(rf"(?:(?:^| ){_BANK_FIELD})+$")
 # Only an entire label composed of transaction metadata is anonymous.
 # A network or payment word inside a real service name stays intact.
 _PLACEHOLDER = re.compile(
-    r"\b(?:online|recurring|automatic|mobile|wallet|card|credit|debit|"
+    rf"\b(?:{_BANK_FIELD}|online|recurring|automatic|mobile|wallet|card|credit|debit|"
     r"payment|purchase|pmt|transaction|point of sale|pos|ach|transfer|"
     r"visa|master ?card|mc|amex|american express|discover|check ?card|"
     r"ending(?: in)? \d+|x*\d+)\b"
@@ -57,12 +62,6 @@ _PLACEHOLDER = re.compile(
 def without_bank_metadata(text: str) -> str:
     """Trim administrative fields from normalized payment instructions."""
     return _BANK_METADATA.sub("", text)
-
-
-def _specific_payee(name: str) -> str:
-    if not _PLACEHOLDER.sub("", without_bank_metadata(name)).strip():
-        return ""
-    return name
 
 
 def _fold(value: str | None) -> str:
@@ -76,9 +75,7 @@ def _words(text: str) -> str:
 
 
 def _strip_suffixes(text: str) -> tuple[str, bool]:
-    # After plan extraction, empty brackets and list separators are ordinary
-    # boundaries. Only complete, trailing administrative fields are removable.
-    text = text.translate(_FIELD_BREAKS).strip()
+    # Only complete, trailing administrative fields are removable from a name.
     original = text
     while suffix := _SUFFIX.search(text):
         text = text[: suffix.start()].rstrip()
@@ -88,7 +85,7 @@ def _strip_suffixes(text: str) -> tuple[str, bool]:
 def normalize(value: str | None) -> str:
     # Classification still needs the full description, including plan text.
     text = _PLAN.sub(r"\1 \2", _fold(value))
-    remainder, _ = _strip_suffixes(text)
+    remainder, _ = _strip_suffixes(text.translate(_FIELD_BREAKS).strip())
     return _words(remainder)
 
 
@@ -100,15 +97,20 @@ def _payee(value: str | None, plans: set[str]) -> tuple[bool, str, bool]:
         return " "
 
     text = _PLAN.sub(collect, _fold(value)).strip(" " + _BOUNDARIES)
-    prefix = _PROCESSOR.match(text)
-    remainder, metadata = _strip_suffixes(text[prefix.end() :] if prefix else text)
-    # A bare processor followed only by metadata has no payee delimiter.
-    if not prefix and _PROCESSOR.fullmatch(remainder):
-        return True, "", metadata
-    name = _words(remainder)
-    if not any(c.isalpha() for c in name):
-        name = ""
-    return bool(prefix), name, metadata
+    start = 0
+    while prefix := _PROCESSOR.match(text, start):
+        start = prefix.end()
+    field = " ".join(text[start:].translate(_FIELD_BREAKS).split())
+    # Test the entire field, in any order. Never delete individual payment
+    # words or processor names from a service such as "Autopay Studio".
+    residual, processors = _PROCESSOR_LABEL.subn(" ", field)
+    residual = _TRANSACTION_LABEL.sub(" ", residual)
+    words = _words(residual)
+    if not _PLACEHOLDER.sub("", words).strip():
+        return bool(start or processors), "", bool(field)
+    remainder, metadata = _strip_suffixes(field)
+    name = _words(remainder) if residual != remainder else words
+    return bool(start), name if any(c.isalpha() for c in name) else "", metadata
 
 
 @dataclass(frozen=True, slots=True)
@@ -141,11 +143,6 @@ def identify(row: Evidence) -> Merchant | None:
     )
     processor = merchant_processor or descriptor_processor
     metadata = merchant_metadata or descriptor_metadata
-    if processor or metadata:
-        # Either field can supply the payee, even when the other is only a
-        # processor prefix. Generic transaction labels supply no identity.
-        merchant = _specific_payee(merchant)
-        descriptor = _specific_payee(descriptor)
     if merchant_processor and descriptor_processor and merchant and descriptor:
         if merchant != descriptor:
             return None  # conflicting explicit submerchants

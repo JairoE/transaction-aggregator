@@ -464,3 +464,23 @@ def test_volatile_reference_and_plan_placement_do_not_change_replacement():
     assert replacement_pairs([old], [new]) == (("a", "b"),)
     for other in ("SQ*Shop [Plan ID X-02]", "SQ*Books [Plan ID X-01]"):
         assert replacement_pairs([old], [replace(new, merchant=other)]) == ()
+
+
+@pytest.mark.parametrize("entity", [None, "shared"])
+@pytest.mark.parametrize(
+    "label",
+    ["AUTOPAY", "PPD ID AB1234", "PAYPAL POS 12345", "PAYPAL", "SQ*ONLINE PAYMENT"],
+)
+def test_administrative_label_cannot_link_processors(entity, label):
+    old = replace(
+        ROW, merchant_id=entity, merchant="PayPal", descriptor=f"PAYPAL*{label}"
+    )
+    for merchant, descriptor in (("SQ", f"SQ*{label}"), (f"SQ*{label}", "SQ")):
+        new = replace(old, id="b", merchant=merchant, descriptor=descriptor)
+        assert replacement_pairs([old], [new]) == ()
+        assert replacement_pairs([new], [old]) == ()
+        assert replacement_pairs([old], [replace(new, merchant="Studio")]) == ()
+    named = replace(old, merchant="Studio")
+    other = replace(old, id="b", merchant=f"SQ*{label}", descriptor="Studio")
+    assert replacement_pairs([named], [other]) == (("a", "b"),)
+    assert replacement_pairs([named], [replace(other, descriptor="Books")]) == ()

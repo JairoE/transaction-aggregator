@@ -305,3 +305,40 @@ def test_plan_delimiters_do_not_interfere_with_terminal_metadata(wrapper, suffix
 def test_administrative_labels_must_not_consume_product_names(name):
     identity = identify(replace(ROW, merchant="SQ", descriptor=f"SQ*{name}"))
     assert identity.name == name.casefold()
+
+
+@pytest.mark.parametrize("entity", [None, "shared"])
+@pytest.mark.parametrize(
+    "label",
+    [
+        "AUTOPAY",
+        "PPD ID AB1234",
+        "PAYPAL POS 12345",
+        "PAYPAL",
+        "PAYPAL*SQ*",
+        "PPD ID AB1234 ONLINE PAYMENT",
+        "TERMINAL #23456 AUTOPAY",
+        "PPD ID AB1234 PAY PAL",
+        "AUTOPAY SQ*TERMINAL #23456",
+        "ONLINE PAYMENT PAYPAL HOLDINGS, INC. AUTO PMT",
+        "AUTO PAY VISA DEBIT ORDER ID AB1234 SQ",
+        "SQ*AUTOPAY (Plan ID A-1) POS 1234",
+    ],
+)
+def test_only_administrative_fields_cannot_supply_a_fallback(entity, label):
+    row = replace(ROW, merchant_id=entity)
+    for field in (label, f"PAYPAL*{label}", f"SQ * PAYPAL*{label}"):
+        for merchant, descriptor in ((field, "SQ"), ("SQ", field), (field, field)):
+            assert (
+                identify(replace(row, merchant=merchant, descriptor=descriptor)) is None
+            )
+        for name in ("Studio", "Credit Card Payment Services", "Autopay Studio"):
+            for merchant, descriptor in ((name, field), (field, name)):
+                named = identify(replace(row, merchant=merchant, descriptor=descriptor))
+                assert named.name == name.casefold()
+
+
+def test_repeated_prefixes_leave_the_actual_payee_and_plan():
+    row = replace(ROW, merchant="PayPal", descriptor="PAYPAL*SQ*Studio Plan ID A-1")
+    assert identify(row) == identify(replace(row, descriptor="SQ*Studio Plan ID A-1"))
+    assert identify(replace(row, merchant="SQ*Books")) is None
