@@ -9,7 +9,7 @@ import pytest
 from sqlalchemy import func, select
 
 from app.models import BankConnection, new_id
-from app.reporting.domain import Period, Snapshot, SourceHealth
+from app.reporting.domain import Change, Money, Period, Reason, Snapshot, SourceHealth
 from app.reporting.models import Report, Request, Run, Schedule
 from app.reporting.schedule import ScheduleMode, periods
 from app.reporting.store import (
@@ -117,6 +117,65 @@ def test_validate_domain_snapshot_and_detach(snapshot_fixture):  # noqa: F811
         payload["items"][0][key] = value
         with pytest.raises(ValueError):
             Prepared("a", payload, (9, 2), snapshot.knowledge_at)
+
+
+async def test_typed_values_and_opaque_ids_round_trip(database, snapshot_fixture):  # noqa: F811
+    await setup_owners(database)
+    opaque = "12345678-1234-4567-8901-123456789012"
+    instant = NOW.replace(microsecond=999999)
+    money = Money("USD", 1234567890123456)
+    reason = Reason(
+        "observed",
+        (
+            ("mask", "0042"),
+            ("values", (money, DUE.date(), False, None, -5, "Plan 123456 É 7890123")),
+        ),
+    )
+    item = replace(
+        snapshot_fixture.items[0],
+        name="Plan 123456 A 7890123",
+        stream_id=opaque,
+        duplicate_ids=(opaque,),
+        reasons=(reason,),
+    )
+    prepared = prepare(
+        now=instant,
+        items=(item,),
+        changes=(Change("card_change", opaque, opaque, "0042", "•••• 1234"),),
+        sources=(SourceHealth(opaque, "Sample", instant, "ready", "none"),),
+    )
+    async with database.session_factory.begin() as session:
+        session.add(
+            BankConnection(
+                owner_id="a",
+                id=opaque,
+                bank_slug="synthetic",
+                institution_id="bank",
+                institution_name="Sample",
+                plaid_environment="sandbox",
+                last_successful_sync_at=instant,
+            )
+        )
+        report = await persist(session, "a", prepared, Manual(new_id()))
+    await database.dispose()
+    async with database.session() as session:
+        saved = await session.get(Report, ("a", report.id))
+        assert saved.generated_at == saved.knowledge_at == instant
+        assert saved.snapshot == prepared.data.to_json_dict()
+        assert saved.snapshot["sources"][0]["cache_as_of"].endswith(".999999Z")
+
+
+async def test_revision_cannot_predate_prior_commit(database):
+    await setup_owners(database)
+    async with database.session_factory.begin() as session:
+        first = await persist(session, "a", prepare(), Manual(new_id()))
+        identity = Revision(new_id(), first.id)
+        with pytest.raises(Conflict):
+            await persist(
+                session, "a", prepare(now=NOW - timedelta(microseconds=1)), identity
+            )
+        same = await persist(session, "a", prepare(), identity)
+        assert same.generated_at == first.generated_at
 
 
 async def test_schedule_cas_and_restart(database):

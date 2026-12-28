@@ -195,10 +195,12 @@ def _fields(record: type) -> dict:
     return get_type_hints(record, localns=vars(domain))
 
 
-def _decode(expected, value):
+def _decode(expected, value, *, identifier=False):
     """Inverse of Snapshot.to_json_dict for schema 1, without coercions."""
     if expected is domain.ReportValue:
-        if value is None or type(value) in (str, int, bool):
+        if type(value) is str:
+            return _decode(str, value)
+        if value is None or type(value) in (int, bool):
             return value
         return _decode(domain.Money, value)
     if expected is domain.Reason:
@@ -226,19 +228,34 @@ def _decode(expected, value):
         )
     if get_origin(expected) is UnionType:
         # All other unions in v1 are T | None.
-        return None if value is None else _decode(get_args(expected)[0], value)
+        return (
+            None
+            if value is None
+            else _decode(get_args(expected)[0], value, identifier=identifier)
+        )
     if get_origin(expected) is tuple and type(value) is list:
-        return tuple(_decode(get_args(expected)[0], item) for item in value)
+        return tuple(
+            _decode(get_args(expected)[0], item, identifier=identifier)
+            for item in value
+        )
     if is_dataclass(expected) and type(value) is dict:
         return expected(
             **{
-                key: _decode(kind, value[key])
+                # Only declared resource references are opaque. Dynamic
+                # fact names and string atoms are always displayable text.
+                key: _decode(kind, value[key], identifier=key.endswith(("_id", "_ids")))
                 for key, kind in _fields(expected).items()
             }
         )
     if expected in (date, datetime):
         return expected.fromisoformat(value)
     if expected in (str, int, bool) and type(value) is expected:
+        if (
+            expected is str
+            and not identifier
+            and domain._safe_bank_label(value) != value
+        ):
+            raise ValueError
         return value
     if isinstance(expected, type) and issubclass(expected, StrEnum):
         return expected(value)
@@ -274,11 +291,6 @@ class Prepared:
                 or not data.config_version.strip()
                 or data.confirmed_count > data.active_count
                 or any(item.version < 0 for item in data.items)
-                or any(
-                    domain._safe_bank_label(label) != label
-                    for item in data.items
-                    for label in (item.name, item.merchant)
-                )
                 or data.knowledge_at > now
                 or data.period.end_exclusive != data.as_of + timedelta(days=1)
                 or data.comparison.end_exclusive > data.period.start
@@ -483,7 +495,7 @@ async def persist(
             .order_by(Report.revision.desc())
             .limit(1)
         )
-        if latest != prior.id:
+        if latest != prior.id or prior.generated_at > prepared.generated_at:
             raise Conflict
         windows = (
             Period(prior.period_start, prior.period_end),
