@@ -286,6 +286,25 @@ def test_item_expected_amount_must_be_positive(snapshot, cents):
         replace(snapshot.items[0], expected=Money("USD", cents))
 
 
+@pytest.mark.parametrize("field", ["monthly", "annual"])
+def test_item_equivalent_amounts_must_be_nonnegative(snapshot, field):
+    with pytest.raises(ValueError, match="nonnegative"):
+        replace(snapshot.items[0], **{field: Money("USD", -1)})
+
+
+@pytest.mark.parametrize(
+    "amounts",
+    [
+        {"expected": Money("CAD", 1)},
+        {"monthly": Money("CAD", 0)},
+        {"expected": None, "annual": Money("CAD", 1)},
+    ],
+)
+def test_item_forecasts_must_use_one_currency(snapshot, amounts):
+    with pytest.raises(ValueError, match="same currency"):
+        replace(snapshot.items[0], **amounts)
+
+
 @pytest.mark.parametrize("cents", [0, -500])
 def test_renewal_amount_must_be_positive(snapshot, cents):
     with pytest.raises(ValueError, match="positive"):
@@ -342,6 +361,50 @@ def test_snapshot_projects_charge_summaries_from_history_charges(snapshot):
             "mask": "1234",
         }
     ]
+
+
+@pytest.mark.parametrize(
+    ("role", "cents", "message"),
+    [
+        (ChargeRole.PURCHASE, -1, "positive"),
+        (ChargeRole.PURCHASE, 0, "positive"),
+        (ChargeRole.REFUND, 1, "negative"),
+        (ChargeRole.REFUND, 0, "negative"),
+    ],
+)
+def test_history_charge_enforces_the_role_amount_sign(role, cents, message):
+    with pytest.raises(ValueError, match=message):
+        HistoryCharge(LEAP_DAY, Money("USD", cents), role)
+
+
+def test_history_charge_validates_and_normalizes_role():
+    with pytest.raises(ValueError, match="ChargeRole"):
+        HistoryCharge(LEAP_DAY, Money("USD", 1), "credit")
+    assert HistoryCharge(LEAP_DAY, Money("USD", -1), "refund").role is ChargeRole.REFUND
+
+
+@pytest.mark.parametrize("field", ["monthly_cents", "annual_cents", "upcoming_cents"])
+def test_totals_forecasts_must_be_nonnegative(field):
+    with pytest.raises(ValueError, match="nonnegative"):
+        Totals("USD", **{field: -1})
+
+
+def test_snapshot_allows_zero_forecasts_and_signed_actuals(snapshot):
+    totals = Totals("USD", -5, -2, -3, 0, 0, 0)
+    item = replace(snapshot.items[0], monthly=Money("USD", 0), annual=Money("USD", 0))
+    payload = replace(snapshot, totals=(totals,), items=(item,)).to_json_dict()
+
+    assert payload["totals"][0] == {
+        "currency": "USD",
+        "actual_cents": -5,
+        "prior_actual_cents": -2,
+        "delta_cents": -3,
+        "monthly_cents": 0,
+        "annual_cents": 0,
+        "upcoming_cents": 0,
+    }
+    zero = {"currency": "USD", "cents": 0}
+    assert payload["items"][0]["monthly"] == payload["items"][0]["annual"] == zero
 
 
 def test_totals_and_snapshot_reject_unsafe_money_or_fact_values(snapshot):
@@ -402,6 +465,57 @@ def test_snapshot_keeps_only_safe_card_masks(snapshot, mask):
     item_json = snapshot_with_mask.to_json_dict()["items"][0]
     safe_mask = mask if mask == "1234" else None
     assert item_json["mask"] == item_json["history"][0]["mask"] == safe_mask
+
+
+@pytest.mark.parametrize(
+    "synthetic_number",
+    [
+        "1111222233334445",
+        "1111 2222 3333 4445",
+        "1111-2222-3333-4445",
+        "1111\u200b2222\u20113333\u202f4445",
+        "１１１１ ٢٢٢٢ 3333 ⁴⁴⁴⁵",
+        "1111·2222·3333·4",
+    ],
+    ids=[
+        "plain",
+        "spaces",
+        "hyphens",
+        "unicode-separators",
+        "unicode-digits",
+        "13-digits",
+    ],
+)
+def test_snapshot_discards_card_numbers_in_bank_display_labels(
+    snapshot, synthetic_number
+):
+    label = f"Sample Bank ({synthetic_number})"
+    item = snapshot.items[0]
+    charge = replace(item.history[0], card=label, institution=label, mask="4445")
+    item = replace(item, institution=label, history=(charge,))
+    source = replace(snapshot.sources[0], institution=label)
+
+    payload = replace(snapshot, items=(item,), sources=(source,)).to_json_dict()
+    item_json = payload["items"][0]
+    assert item_json["institution"] is None
+    assert item_json["history"][0]["card"] is None
+    assert item_json["history"][0]["institution"] is None
+    assert item_json["history"][0]["mask"] == "4445"
+    assert payload["sources"][0]["institution"] == "Unknown institution"
+
+
+def test_snapshot_preserves_bank_labels_with_benign_digits(snapshot):
+    label = "Sample Bank 24/7"
+    item = snapshot.items[0]
+    charge = replace(item.history[0], card="Sample Card •••• 1234", institution=label)
+    item = replace(item, institution=label, history=(charge,))
+    source = replace(snapshot.sources[0], institution=label)
+
+    payload = replace(snapshot, items=(item,), sources=(source,)).to_json_dict()
+    item_json = payload["items"][0]
+    assert item_json["institution"] == item_json["history"][0]["institution"] == label
+    assert item_json["history"][0]["card"] == "Sample Card •••• 1234"
+    assert payload["sources"][0]["institution"] == label
 
 
 def test_snapshot_rejects_objects_in_structured_facts_and_change_values(snapshot):
