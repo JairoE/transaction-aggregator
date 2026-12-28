@@ -9,6 +9,7 @@ from sqlalchemy import engine_from_config, pool
 
 from app.models import Base
 from app.push import models as _push_models  # noqa: F401
+from app.reporting import models as _reporting_models  # noqa: F401
 from app.subscriptions import models as _subscription_models  # noqa: F401
 
 config = context.config
