@@ -14,8 +14,13 @@ from app.models import BankConnection, CardAccount, Owner, SyncJob, Transaction
 from tests.conftest import alembic_config
 
 
-def test_populated_round_trip(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.fixture(autouse=True)
+def clear_external_database_url(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Alembic prefers the process URL, so clear it before migration fixtures run.
     monkeypatch.delenv("DATABASE_URL", raising=False)
+
+
+def test_populated_round_trip(tmp_path: Path) -> None:
     path = tmp_path / "cache.db"
     url = f"sqlite+pysqlite:///{path}"
     config = alembic_config(url)

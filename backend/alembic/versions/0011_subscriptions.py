@@ -162,6 +162,7 @@ def upgrade() -> None:
         sa.ForeignKeyConstraint(["owner_id"], ["owners.id"], ondelete="CASCADE"),
         sa.PrimaryKeyConstraint("owner_id", "id"),
         sa.UniqueConstraint("owner_id", "version", name="ux_si_decisions_version"),
+        sqlite_with_rowid=False,
     )
     op.create_index(
         "ix_si_decisions_stream",
@@ -533,6 +534,16 @@ def _history_guards() -> None:
         _reject(f"{table}_identity", f"UPDATE OF owner_id, id ON si_{table}", "1")
     for table in ("decisions", "assignments", "currency_approvals", "lineage"):
         _reject(f"{table}_immutable", f"UPDATE ON si_{table}", "1")
+    # REPLACE can skip DELETE triggers when recursive triggers are disabled.
+    # Decisions have no SQLite rowid, so these are the only conflicting keys.
+    _reject(
+        "decisions_append_only",
+        "INSERT ON si_decisions",
+        """EXISTS (SELECT 1 FROM si_decisions
+            WHERE owner_id = NEW.owner_id AND id = NEW.id)
+        OR EXISTS (SELECT 1 FROM si_decisions
+            WHERE owner_id = NEW.owner_id AND version = NEW.version)""",
+    )
     for table in ("decisions", "lineage"):
         _reject(
             f"{table}_retain",

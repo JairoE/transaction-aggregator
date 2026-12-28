@@ -283,6 +283,7 @@ class Decision(_Owned, Base):
             "'confirm_currency')",
             name="ck_si_decisions_action",
         ),
+        {"sqlite_with_rowid": False},
     )
 
     version: Mapped[int]

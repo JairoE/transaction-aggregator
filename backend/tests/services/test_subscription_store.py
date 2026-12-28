@@ -1,8 +1,8 @@
 from datetime import UTC, date, datetime
 
 import pytest
-from sqlalchemy import delete, func, select, update
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy import delete, func, select, text, update
+from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models import BankConnection, CardAccount, Owner, Transaction
@@ -21,6 +21,12 @@ from app.subscriptions.store import load_evidence, source_id_for_transaction
 
 DAY = date(2026, 3, 10)
 OBSERVED = datetime(2026, 3, 11, tzinfo=UTC)
+
+
+@pytest.fixture(autouse=True)
+def clear_external_database_url(monkeypatch: pytest.MonkeyPatch) -> None:
+    # The shared settings fixture installs its own temporary URL after this one.
+    monkeypatch.delenv("DATABASE_URL", raising=False)
 
 
 def transaction(id: str) -> Transaction:
@@ -282,6 +288,48 @@ def decision(version, action, stream="s"):
         expected_cents=1100,
         expected_currency="USD",
     )
+
+
+async def test_decisions_cannot_be_replaced_with_recursive_triggers_off(cache):
+    await cache.execute(text("PRAGMA recursive_triggers = OFF"))
+    assert await cache.scalar(text("PRAGMA recursive_triggers")) == 0
+    await save(cache, Stream(owner_id="a", id="s"), Stream(owner_id="b", id="s"))
+    original = decision(1, "edit")
+    await save(cache, original)
+
+    replacement = text("""
+        INSERT OR REPLACE INTO si_decisions
+            (owner_id, id, version, stream_id, action, effective_date)
+        VALUES (:owner, :id, :version, 's', 'dismiss', '2026-03-10')
+    """)
+    for id, version in ((original.id, 2), ("new", 1)):
+        with pytest.raises(IntegrityError, match="si_decisions_append_only"):
+            await cache.execute(
+                replacement, {"owner": "a", "id": id, "version": version}
+            )
+    with pytest.raises(OperationalError, match="no column named rowid"):
+        await cache.execute(
+            text("""
+            INSERT OR REPLACE INTO si_decisions
+                (rowid, owner_id, id, version, stream_id, action, effective_date)
+            VALUES (1, 'a', 'new', 2, 's', 'dismiss', '2026-03-10')
+        """)
+        )
+
+    await cache.execute(replacement, {"owner": "b", "id": original.id, "version": 1})
+    await save(cache, decision(2, "dismiss"))
+    assert [
+        tuple(row)
+        for row in await cache.execute(
+            select(
+                Decision.owner_id, Decision.version, Decision.action, Decision.name
+            ).order_by(Decision.owner_id, Decision.version)
+        )
+    ] == [
+        ("a", 1, "edit", "Manual name"),
+        ("a", 2, "dismiss", "Manual name"),
+        ("b", 1, "dismiss", None),
+    ]
 
 
 async def test_decisions_approvals_and_source_purge(cache):
