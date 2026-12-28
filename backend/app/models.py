@@ -602,3 +602,6 @@ __all__ = [
     "new_id",
     "utcnow",
 ]
+
+# Register feature tables after Base and the legacy models are defined.
+from app.subscriptions import models as _subscription_models  # noqa: E402,F401
