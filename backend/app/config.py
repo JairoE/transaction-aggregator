@@ -3,9 +3,17 @@
 from __future__ import annotations
 
 from functools import lru_cache
+from pathlib import Path
 from typing import Literal
 
-from pydantic import AnyHttpUrl, Field, SecretStr, model_validator
+from pydantic import (
+    AnyHttpUrl,
+    Field,
+    SecretStr,
+    ValidationInfo,
+    field_validator,
+    model_validator,
+)
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 Environment = Literal["test", "demo", "sandbox", "production"]
@@ -19,6 +27,7 @@ class Settings(BaseSettings):
         env_file_encoding="utf-8",
         extra="ignore",
         case_sensitive=False,
+        hide_input_in_errors=True,
     )
 
     environment: Environment = "sandbox"
@@ -40,6 +49,31 @@ class Settings(BaseSettings):
     sync_lease_seconds: int = Field(default=60, ge=5, le=300)
     sync_heartbeat_seconds: int = Field(default=15, ge=1, le=120)
     provider_timeout_seconds: int = Field(default=40, ge=1, le=240)
+
+    # Load and check the optional credentials separately from app startup.
+    push_enabled: bool = False
+    push_vapid_private_key_file: Path | None = Field(default=None, repr=False)
+    push_vapid_subject: str | None = Field(default=None, repr=False)
+    push_vapid_version: int = Field(default=1, ge=1)
+    push_encryption_key: SecretStr | None = None
+    push_encryption_key_version: int = Field(default=1, ge=1)
+
+    @field_validator(
+        "push_enabled",
+        "push_vapid_private_key_file",
+        "push_vapid_subject",
+        "push_vapid_version",
+        "push_encryption_key",
+        "push_encryption_key_version",
+        mode="before",
+    )
+    @classmethod
+    def _default_blank_push_settings(
+        cls, value: object, info: ValidationInfo
+    ) -> object:
+        if isinstance(value, str) and not value.strip():
+            return cls.model_fields[info.field_name].default
+        return value
 
     @model_validator(mode="after")
     def _validate(self) -> Settings:

@@ -5,7 +5,7 @@ requires-python = ">=3.12,<3.13"
 dependencies = [
   "alembic>=1.16,<2",
   "aiosqlite>=0.21,<1",
-  "cryptography>=45,<46",
+  "cryptography>=51.0.1,<52",
   "email-validator>=2.2,<3",
   "fastapi>=0.116,<1",
   "httpx>=0.28,<1",
@@ -13,6 +13,7 @@ dependencies = [
   "pyjwt[crypto]>=2.10,<3",
   "pydantic-settings>=2.10,<3",
   "pwdlib[argon2]>=0.2,<1",
+  "pywebpush==2.5.0",
   "sqlalchemy[asyncio]>=2.0.43,<3",
   "uvicorn[standard]>=0.35,<1",
 ]
