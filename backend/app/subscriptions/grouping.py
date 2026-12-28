@@ -18,7 +18,7 @@ from app.reporting.domain import Evidence, Reason
 from .eligibility import Excluded, currency_bucket, eligible, non_spend_kind
 from .merchant import Merchant, identify
 
-GROUPING_VERSION = "1"
+GROUPING_VERSION = "2"
 
 
 @dataclass(frozen=True, slots=True)
@@ -57,35 +57,68 @@ def _phase_tracks(rows: list[Evidence]) -> list[list[Evidence]]:
         day = row.posted_date
         assert day is not None
         months[day.year, day.month].append(row)
-    if len(months) < 2 or any(len(month) != 2 for month in months.values()):
+    paired = [month for month in months.values() if len(month) == 2]
+    if len(paired) < 2 or len(months) - len(paired) > 1:
         return [rows]
-    phases = [list(phase) for phase in zip(*months.values(), strict=True)]
-    # Exact repeated calendar days support two phases, even when some
-    # intervals happen to be 14 days apart.
-    fixed = all(len({r.posted_date.day for r in phase}) == 1 for phase in phases)
-    if not fixed and all(10 <= _gap(a, b) <= 18 for a, b in pairwise(rows)):
+    if any(len(month) > 2 for month in months.values()) or any(
+        _gap(*month) < 3 for month in paired
+    ):
         return [rows]
+
+    phases = [list(phase) for phase in zip(*paired, strict=True)]
+    # A single unpaired posting must fit exactly one established phase.
+    for month in months.values():
+        if len(month) == 1:
+            row = month[0]
+            candidates = [
+                phase
+                for phase in phases
+                if all(abs(r.posted_date.day - row.posted_date.day) <= 4 for r in phase)
+            ]
+            if len(candidates) != 1:
+                return [rows]
+            candidates[0].append(row)
+            candidates[0].sort(key=lambda r: r.posted_date)
+
+    spreads = []
     for phase in phases:
         days = [row.posted_date.day for row in phase]
-        if max(days) - min(days) > 4:
-            return [rows]
-    if min(_gap(*month) for month in months.values()) < 3:
+        spreads.append(max(days) - min(days))
+    if max(spreads) > 4:
+        return [rows]
+    # Fixed calendar days favor two phases. Otherwise a plausible fortnightly
+    # run (including a skipped posting) stays together for the detector.
+    if any(spreads) and all(
+        10 <= gap <= 18 or 24 <= gap <= 32
+        for gap in (_gap(a, b) for a, b in pairwise(rows))
+    ):
         return [rows]
     return phases
 
 
 def _tracks(rows: list[Evidence]) -> tuple[list[list[Evidence]], str | None]:
+    # An exact fortnightly sequence with varying amounts can mimic two
+    # monthly plans. Keep it intact, including a possible missed posting.
+    if len(rows) >= 4:
+        gaps = {_gap(a, b) for a, b in pairwise(rows)}
+        if 14 in gaps and gaps <= {14, 28}:
+            return [rows], None
+
     # Repeated *interleaved* price levels are evidence of separate plans.
     # Non-overlapping levels (including introductory prices) remain one track.
     prices = defaultdict(list)
     for row in rows:
         prices[row.amount_cents].append(row)
-    if len(prices) >= 2 and all(len(level) >= 2 for level in prices.values()):
-        latest = None
-        for level in prices.values():
-            if latest and level[0].posted_date <= latest:
-                return list(prices.values()), "concurrent_amounts"
-            latest = level[-1].posted_date
+    repeated = [level for level in prices.values() if len(level) >= 2]
+    # One incidental price must not erase two recurring plans. Keep frequent
+    # visits or multiple unexplained prices together as contradictory evidence.
+    if (
+        len(repeated) >= 2
+        and len(prices) - len(repeated) <= 1
+        and all((_typical_gap(level) or 0) >= 3 for level in repeated)
+        and any(a[-1].posted_date >= b[0].posted_date for a, b in pairwise(repeated))
+    ):
+        return list(prices.values()), "concurrent_amounts"
     phases = _phase_tracks(rows)
     return phases, "concurrent_phases" if len(phases) > 1 else None
 
@@ -148,10 +181,14 @@ def _duplicates(
             if first.card_id == second.card_id:
                 if delta or first.amount_cents != second.amount_cents:
                     continue
-            elif delta > max(drift[i], drift[j]) or not compatible_price(
-                first.amount_cents, second.amount_cents
-            ):
-                continue
+            else:
+                # Same-day postings have no established order. Consider either
+                # direction before ruling out a possible duplicate.
+                a, b = first.amount_cents, second.amount_cents
+                if delta > max(drift[i], drift[j]) or not (
+                    compatible_price(a, b) or (delta == 0 and compatible_price(b, a))
+                ):
+                    continue
             disputed.update((first.id, second.id))
             if i != j:
                 peers[i].add(j)
@@ -177,7 +214,9 @@ def _candidates(
     candidates = []
     for i, track in enumerate(tracks):
         reasons = [*common, Reason("observations", (("count", len(track)),))]
-        if splits[i]:
+        if splits[i] == "concurrent_amounts" and len(track) == 1:
+            reasons.append(Reason("unmatched_amount"))
+        elif splits[i]:
             reasons.append(Reason(splits[i]))
         if len({row.card_id for row in track}) > 1:
             reasons.append(Reason("possible_card_change"))

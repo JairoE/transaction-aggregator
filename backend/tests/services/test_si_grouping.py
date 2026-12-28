@@ -253,3 +253,84 @@ def test_cross_card_overlap_stays_on_original_cards_when_posting_order_flips():
     result = group(rows, END)
     assert tracks(result) == {("a", "d", "e"), ("b", "c", "f")}
     assert result.disputed_ids == tuple("abcdef")
+
+
+def test_shared_processor_legal_name_and_entity_cannot_merge_payees():
+    rows = [
+        charge(
+            str(m),
+            m,
+            merchant="PayPal Inc",
+            descriptor="PAYPAL*Music" if m % 2 else "PAYPAL*Books",
+        )
+        for m in range(1, 7)
+    ]
+    assert tracks(group(rows, END)) == {("1", "3", "5"), ("2", "4", "6")}
+
+
+@pytest.mark.parametrize("missing", [2, 23])
+def test_two_phases_survive_one_missing_observation(missing):
+    rows = [
+        charge(f"{m}-{d}", m, d)
+        for m in range(1, 6)
+        for d in (2, 23)
+        if (m, d) != (3, missing)
+    ]
+    result = group(rows, END)
+    assert tracks(result) == {
+        tuple(f"{m}-{d}" for m in range(1, 6) if (m, d) != (3, missing))
+        for d in (2, 23)
+    }
+    assert all("concurrent_phases" in codes(c) for c in result.groups)
+
+
+def test_single_other_price_does_not_hide_concurrent_amounts():
+    rows = [
+        charge(f"{m}-{a}", m, day, amount=a)
+        for m in range(1, 6)
+        for a, day in ((1200, 2), (2400, 23))
+    ]
+    rows.append(charge("extra", 3, 14, amount=4200))
+    result = group(rows, END)
+    assert tracks(result) == {
+        tuple(f"{m}-{a}" for m in range(1, 6)) for a in (1200, 2400)
+    } | {("extra",)}
+    assert "unmatched_amount" in codes(
+        next(c for c in result.groups if c.key == "extra")
+    )
+    assert result == group(rows[::-1], END)
+
+
+@pytest.mark.parametrize(
+    ("days", "prices"),
+    [
+        (1, (100, 200, 100, 300, 200, 100, 200)),
+        (14, (100, 200, 100, 300, 200, 100, 200)),
+        (31, (100, 100, 300, 200, 200)),
+    ],
+)
+def test_incidental_price_does_not_split_single_track(days, prices):
+    rows = [
+        charge(str(i), posted_date=START + timedelta(days=i * days), amount=price)
+        for i, price in enumerate(prices)
+    ]
+    assert tracks(group(rows, END)) == {tuple(row.id for row in rows)}
+
+
+def test_fortnights_with_one_skipped_posting_stay_together():
+    rows = [
+        charge(str(i), posted_date=date(2026, 1, 9) + timedelta(days=i * 14))
+        for i in range(6)
+        if i != 2
+    ]
+    assert tracks(group(rows, END)) == {tuple(row.id for row in rows)}
+
+
+@pytest.mark.parametrize(("a", "b"), [("a", "b"), ("b", "a")])
+def test_same_day_duplicate_tolerance_does_not_depend_on_source_ids(a, b):
+    first = charge(a, amount=2000, card="A")
+    second = charge(b, amount=2105, card="B")
+    result = group([first, second], END)
+    assert result.disputed_ids == ("a", "b")
+    assert all("possible_duplicate" in codes(c) for c in result.groups)
+    assert not group([first, replace(second, amount_cents=2106)], END).disputed_ids

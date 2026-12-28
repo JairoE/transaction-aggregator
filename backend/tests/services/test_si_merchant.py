@@ -77,3 +77,13 @@ def test_preserve_long_plan_ids_and_reject_contradictory_processor_payees():
         is None
     )
     assert identify(replace(ROW, merchant="PayPal", descriptor="Payment")) is None
+
+
+@pytest.mark.parametrize("name", ["PayPal Inc", "PayPal, Inc.", "PayPal LLC"])
+def test_processor_legal_name_is_not_the_submerchant(name):
+    processor = replace(ROW, merchant_id="entity", merchant=name)
+    assert identify(processor) is None
+    music = identify(replace(processor, descriptor="PAYPAL*Music"))
+    books = identify(replace(processor, descriptor="PAYPAL*Books"))
+    assert music.key != books.key
+    assert music.key == identify(replace(processor, merchant="PayPal*Music")).key

@@ -51,8 +51,17 @@ def non_spend_kind(row: Evidence) -> StreamKind | None:
     """Separate non-spend tracks even when a merchant also has real purchases."""
     category = normalize(row.category)
     descriptor = normalize(row.descriptor)
-    if "card payment" in category or re.search(
-        r"\b(?:credit card payment|card payment|payment thank you)\b", descriptor
+    # Plaid's primary "Loan Payments" also covers installments. Look for
+    # the actual payment instruction, not a service with "card payment" in its name.
+    if (
+        "card payment" in category
+        or re.search(r"\bpayment thank you\b", descriptor)
+        or re.search(r"\b(?:ach|credit) card (?:payment|pmt)\b", descriptor)
+        or re.search(r"\bcard (?:payment|pmt)(?: \d+)?$", descriptor)
+        or (
+            category == "loan payments"
+            and re.search(r"\bcard (?:payment|pmt)\b", descriptor)
+        )
     ):
         return StreamKind.CARD_PAYMENT
     if category.startswith("transfer") or re.match(
@@ -173,6 +182,23 @@ def eligible(rows: Sequence[Evidence], as_of: date) -> Eligible:
     )
 
 
+def _replacement_key(row: Evidence) -> tuple | None:
+    if (
+        row.posted_date is None
+        or row.amount_cents <= 0
+        or not is_supported_currency(currency_bucket(row))
+        or (merchant := identify(row)) is None
+    ):
+        return None
+    return (
+        row.card_id,
+        row.currency,
+        row.amount_cents,
+        merchant.key,
+        non_spend_kind(row),
+    )
+
+
 def replacement_pairs(
     removed: Sequence[Evidence], added: Sequence[Evidence]
 ) -> tuple[tuple[str, str], ...]:
@@ -189,42 +215,19 @@ def replacement_pairs(
     # seven civil dates per addition instead of scanning all removed rows.
     index = defaultdict(list)
     for prior in removed:
-        if (
-            prior.posted_date
-            and prior.amount_cents > 0
-            and is_supported_currency(currency_bucket(prior))
-            and (merchant := identify(prior))
-        ):
-            index[
-                prior.card_id,
-                prior.currency,
-                prior.amount_cents,
-                merchant.key,
-                prior.posted_date.toordinal(),
-            ].append(prior.id)
+        if (key := _replacement_key(prior)) is not None:
+            index[key, prior.posted_date.toordinal()].append(prior.id)
     for row in added:
         if row.id in old:
             pairs[row.id].append(row.id)
         elif row.predecessor_id is not None:
             if row.predecessor_id in old:
                 pairs[row.predecessor_id].append(row.id)
-        elif (
-            row.posted_date
-            and row.amount_cents > 0
-            and is_supported_currency(currency_bucket(row))
-        ):
-            merchant = identify(row)
-            if merchant is None:
-                continue
+        elif (key := _replacement_key(row)) is not None:
             for delta in range(-3, 4):
-                signature = (
-                    row.card_id,
-                    row.currency,
-                    row.amount_cents,
-                    merchant.key,
-                    row.posted_date.toordinal() + delta,
-                )
-                for prior_id in index.get(signature, ()):
+                for prior_id in index.get(
+                    (key, row.posted_date.toordinal() + delta), ()
+                ):
                     possible[prior_id].append(row.id)
 
     # Explicit links win. For all other links require uniqueness on BOTH ends.

@@ -17,7 +17,9 @@ _SUFFIX = re.compile(
 _PROCESSOR = re.compile(
     r"^(?:pay\s*pal|pp|stripe|sq|square|tst|toast|shopify|shop pay|"
     r"amazon pay|apple pay|apple\.com/bill|google pay|google|venmo|"
-    r"cash app|[\w-]+ pay)(?:\s*[*:/#-]+\s*|$)"
+    r"cash app|[\w-]+ pay)"
+    r"(?:,?\s+(?:inc|incorporated|corp|corporation|llc|ltd|limited)\.?)?"
+    r"(?:\s*[*:/#-]+\s*|$)"
 )
 _PLAN = re.compile(r"\b(?:plan|tier|package)\s*\d+\b")
 

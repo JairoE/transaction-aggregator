@@ -176,3 +176,51 @@ def test_non_spend_is_separate_even_before_grouping():
     assert not result.purchases
     assert result.non_spend == (transfer, payment)
     assert result.excluded == (Excluded("a", "transfer"), Excluded("b", "card_payment"))
+
+
+def test_payment_abbreviation_with_primary_category_and_named_service():
+    def named(id, name, category):
+        return replace(ROW, id=id, merchant=name, descriptor=name, category=category)
+
+    payment = named("p", "ACH CREDIT CARD PMT", "Loan Payments")
+    plan = named("s", "Card Payment Services Monthly Plan 2", "Entertainment")
+    loan = named("l", "Installment 2 of 12", "Loan Payments")
+    result = eligible([plan, payment, loan], DAY)
+    assert result.purchases == (loan, plan)
+    assert result.non_spend == (payment,)
+    assert result.excluded == (Excluded("p", "card_payment"),)
+
+
+@pytest.mark.parametrize(
+    "descriptor", ["ACH CREDIT CARD PMT BANK", "CREDIT CARD PAYMENT ONLINE"]
+)
+def test_explicit_payment_instruction_with_reference_and_missing_category(descriptor):
+    row = replace(ROW, descriptor=descriptor)
+    result = eligible([row], DAY)
+    assert result.non_spend == (row,)
+    assert not result.purchases
+
+
+def test_fuzzy_replacement_cannot_change_processor_payee():
+    music = replace(ROW, merchant="PayPal Inc", descriptor="PAYPAL*Music")
+    books = replace(music, id="b", descriptor="PAYPAL*Books")
+    assert replacement_pairs([music], [books]) == ()
+    assert replacement_pairs([music], [replace(music, id="b")]) == (("a", "b"),)
+
+
+@pytest.mark.parametrize(
+    ("before", "after"),
+    [
+        ("TRANSFER_OUT", None),
+        (None, "TRANSFER_OUT"),
+        ("LOAN_PAYMENTS_CREDIT_CARD_PAYMENT", None),
+        (None, "LOAN_PAYMENTS_CREDIT_CARD_PAYMENT"),
+        ("TRANSFER_OUT", "LOAN_PAYMENTS_CREDIT_CARD_PAYMENT"),
+    ],
+)
+def test_only_explicit_links_survive_change_in_spend_kind(before, after):
+    old = replace(ROW, category=before)
+    new = replace(ROW, id="b", category=after)
+    assert replacement_pairs([old], [new]) == ()
+    assert replacement_pairs([old], [replace(new, predecessor_id="a")]) == (("a", "b"),)
+    assert replacement_pairs([old], [replace(new, id="a")]) == (("a", "a"),)
