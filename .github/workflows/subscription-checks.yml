@@ -1,0 +1,70 @@
+name: Subscription checks
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, edited]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    name: Application checks
+    # Retargeting a stacked PR changes its merge revision.
+    if: >-
+      (github.event_name == 'pull_request' &&
+       startsWith(github.head_ref, 'feature/si-') &&
+       (github.event.action != 'edited' || github.event.changes.base.ref)) ||
+      (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main')
+    concurrency:
+      group: ${{ github.workflow }}-${{ github.ref }}
+      cancel-in-progress: true
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      UV_LOCKED: 'true'
+      UV_PYTHON: '3.12.13'
+      UV_PYTHON_DOWNLOADS: never
+
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          # GitHub supplies the synthetic merge revision for pull requests.
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405 # v6.2.0
+        with:
+          python-version: '3.12.13'
+
+      - uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e # v6.4.0
+        with:
+          node-version: '24.11.0'
+          package-manager-cache: false
+
+      - name: Install pinned tools
+        run: |
+          python -m pip install --only-binary=:all: --no-deps uv==0.11.19
+          npm install --global --ignore-scripts pnpm@9.15.9
+
+      - name: Install locked dependencies
+        run: |
+          uv sync --project backend --locked --all-groups
+          pnpm --dir frontend install --frozen-lockfile
+
+      - name: Require one Alembic head
+        run: |
+          uv run --directory backend python - <<'PY'
+          from alembic.config import Config
+          from alembic.script import ScriptDirectory
+
+          heads = ScriptDirectory.from_config(Config("alembic.ini")).get_heads()
+          if len(heads) != 1:
+              raise SystemExit(f"Expected one Alembic head, found {len(heads)}: {heads}")
+          print(f"Alembic head: {heads[0]}")
+          PY
+
+      - name: Run application checks
+        # The backend static-app tests need the built frontend.
+        run: make -j1 build check
