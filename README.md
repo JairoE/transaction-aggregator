@@ -1,5 +1,7 @@
 # Transaction Aggregator
 
+“The design favors privacy and operational simplicity for one owner. At larger scale, I’d move from SQLite to Postgres and separate the worker behind an external queue.”
+
 A private, single-owner, local-first web app for searching credit-card
 transactions across Capital One, Chase, Citi, and Wells Fargo from one search
 box. Connections go through Plaid; transactions are cached in local SQLite, so
