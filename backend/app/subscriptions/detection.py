@@ -75,6 +75,8 @@ def detect(
     grouping: Grouping, as_of: date, config: DetectionConfig
 ) -> tuple[Prediction, ...]:
     """Fit and classify one committed grouping without reading mutable state."""
+    if grouping.as_of != as_of:
+        raise ValueError("grouping cutoff does not match detection cutoff")
     predictions = []
     for supplied in sorted(grouping.groups, key=lambda candidate: candidate.key):
         rows = tuple(

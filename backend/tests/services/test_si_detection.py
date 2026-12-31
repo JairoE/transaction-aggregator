@@ -3,6 +3,8 @@
 from dataclasses import replace
 from datetime import date, timedelta
 
+import pytest
+
 from app.reporting.domain import (
     Confidence,
     CurrencySource,
@@ -86,6 +88,20 @@ def test_known_bill_and_finite_installment_are_not_subscriptions():
     assert generic.kind is StreamKind.INSTALLMENT and "loan_category" in codes(generic)
 
 
+def test_slash_installment_count_is_not_promoted_to_subscription():
+    rows = [
+        replace(
+            posting(str(month), date(2026, month, 5)),
+            descriptor=f"Installment {month}/12",
+        )
+        for month in (1, 2, 3)
+    ]
+    (result,) = predict(rows, date(2026, 3, 10))
+    assert result.kind is StreamKind.INSTALLMENT
+    assert "finite_payment_count" in codes(result)
+    assert result.expected is not None and result.expected.cents == 1200
+
+
 def test_payment_and_transfer_candidates_do_not_project_spend():
     rows = [
         posting(str(i), date(2026, m, 5), category="Card Payment", amount=1200)
@@ -159,6 +175,7 @@ def test_uncertain_currency_and_future_observations_never_create_projection():
         (),
         (),
         (),
+        date(2026, 2, 1),
     )
     (cutoff,) = detect(source, date(2026, 2, 1), DetectionConfig())
     assert cutoff.evidence_ids == ("early",)
@@ -167,7 +184,7 @@ def test_uncertain_currency_and_future_observations_never_create_projection():
 
 def test_manual_grouping_cannot_promote_a_credit_to_a_purchase():
     credit = posting("credit", date(2026, 1, 5), -1200)
-    source = Grouping((Candidate("hint", (credit,), ()),), (), (), ())
+    source = Grouping((Candidate("hint", (credit,), ()),), (), (), (), date(2026, 2, 1))
     assert detect(source, date(2026, 2, 1), DetectionConfig()) == ()
 
 
@@ -199,6 +216,45 @@ def test_introductory_price_is_explained_and_not_high():
     )
 
 
+def test_single_out_of_band_price_step_is_provisional():
+    rows = [posting("a", date(2026, 1, 5), 1200), posting("b", date(2026, 2, 5), 1600)]
+    (result,) = predict(rows, date(2026, 2, 10))
+    assert result.kind is StreamKind.SUBSCRIPTION
+    assert result.confidence is Confidence.PROBABLE
+    assert "price_step_provisional" in codes(result)
+    assert "introductory_price_possible" not in codes(result)
+
+
+def test_future_grouping_cannot_restate_past_classification():
+    old = [
+        replace(posting(str(month), date(2026, month, 5)), merchant_id=None)
+        for month in (1, 2, 3)
+    ]
+    future = [
+        replace(
+            posting(str(month), date(2026, month, 5)),
+            merchant_id=f"entity-{month}",
+        )
+        for month in (4, 5)
+    ]
+    cutoff = date(2026, 3, 10)
+    (past,) = detect(group(old, cutoff), cutoff, DetectionConfig())
+    assert past.confidence is Confidence.HIGH and past.expected is not None
+    with pytest.raises(ValueError, match="grouping cutoff"):
+        detect(group([*old, *future], date(2026, 5, 10)), cutoff, DetectionConfig())
+
+
+def test_equal_quality_anchor_tie_cannot_be_high_confidence():
+    rows = [
+        posting(str(month), date(2026, month, 5 if month % 2 else 6))
+        for month in (1, 2, 3, 4)
+    ]
+    (result,) = predict(rows, date(2026, 4, 10))
+    assert result.frequency is Frequency.MONTHLY
+    assert result.confidence is Confidence.PROBABLE
+    assert "timing_tie" in codes(result)
+
+
 def test_single_isolated_price_step_can_remain_high():
     rows = [
         posting(str(month), date(2026, month, 5), 1600 if month == 2 else 1200)
@@ -213,7 +269,11 @@ def test_single_isolated_price_step_can_remain_high():
 def test_unresolved_concurrent_tracks_have_no_estimate():
     rows = tuple(posting(str(month), date(2026, month, 5)) for month in (1, 2, 3))
     source = Grouping(
-        (Candidate("hint", rows, (Reason("concurrent_phases"),)),), (), (), ()
+        (Candidate("hint", rows, (Reason("concurrent_phases"),)),),
+        (),
+        (),
+        (),
+        date(2026, 3, 10),
     )
     (result,) = detect(source, date(2026, 3, 10), DetectionConfig())
     assert result.confidence is Confidence.POSSIBLE

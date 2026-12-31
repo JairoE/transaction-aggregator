@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+import unicodedata
 from dataclasses import dataclass
 from datetime import date
 from itertools import pairwise
@@ -16,7 +17,7 @@ from .merchant import normalize
 
 
 _FINITE_PAYMENT = re.compile(
-    r"\b(?:installment|instalment|payment|loan)\s+(\d+)\s+(?:of|/)\s*(\d+)\b"
+    r"\b(?:installment|instalment|payment|loan)\s+(\d+)\s*(?:of|/)\s*(\d+)\b"
 )
 _HABITUAL_CATEGORIES = ("grocer", "restaurant", "food", "dining", "coffee", "bar ")
 _BILL_CATEGORIES = ("utilit", "bill", "rent", "insurance", "telephone", "internet")
@@ -38,7 +39,11 @@ def _kind(candidate: Candidate, fit: Fit | None) -> tuple[StreamKind, Reason | N
         kind = sorted(non_spend, key=lambda kind: kind.value)[0]
         return kind, Reason(kind.value)
     categories = [normalize(row.category) for row in rows]
-    descriptions = [normalize(row.descriptor) for row in rows]
+    # Retain the separator for an explicit finite count such as "1/12".
+    # Only integer counts enter the reason; the raw descriptor stays private.
+    descriptions = [
+        unicodedata.normalize("NFKC", row.descriptor).casefold() for row in rows
+    ]
     for value in descriptions:
         match = _FINITE_PAYMENT.search(value)
         if match and 0 < int(match[1]) <= int(match[2]):
@@ -87,8 +92,10 @@ def _pricing(rows: tuple[Evidence, ...]) -> tuple[str, tuple[Reason, ...]]:
         return "stable", changes
     first = outside[0]
     new_level = amounts[first]
-    if first == 1 and all(
-        compatible_price(new_level, amount) for amount in amounts[1:]
+    if (
+        len(rows) >= 3
+        and first == 1
+        and all(compatible_price(new_level, amount) for amount in amounts[1:])
     ):
         return "introductory", changes + (Reason("introductory_price_possible"),)
     if outside == [first] and first < len(amounts) - 1:

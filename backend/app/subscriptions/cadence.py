@@ -184,6 +184,7 @@ def best_fit(rows: Sequence[Evidence], as_of: date) -> Fit | None:
     if len(usable) < 2:
         return None
     best_per_frequency: list[Fit] = []
+    anchor_ties: dict[Frequency, bool] = {}
     for frequency in Frequency:
         choices = (
             _fit(usable, frequency, anchor, as_of)
@@ -191,18 +192,20 @@ def best_fit(rows: Sequence[Evidence], as_of: date) -> Fit | None:
         )
         fits = [choice for choice in choices if choice is not None]
         if fits:
-            best_per_frequency.append(
-                min(
-                    fits,
-                    key=lambda fit: (
-                        -fit.quality[0],
-                        -fit.quality[1],
-                        -fit.quality[2],
-                        fit.matched[0][0],
-                        fit.anchor,
-                    ),
-                )
+            best = min(
+                fits,
+                key=lambda fit: (
+                    -fit.quality[0],
+                    -fit.quality[1],
+                    -fit.quality[2],
+                    fit.matched[0][0],
+                    fit.anchor,
+                ),
             )
+            anchor_ties[frequency] = (
+                sum(fit.quality == best.quality for fit in fits) > 1
+            )
+            best_per_frequency.append(best)
     if not best_per_frequency:
         return None
     chosen = min(
@@ -223,7 +226,8 @@ def best_fit(rows: Sequence[Evidence], as_of: date) -> Fit | None:
         chosen.longest_gap,
         chosen.drift_days,
         chosen.next_date,
-        any(
+        anchor_ties[chosen.frequency]
+        or any(
             other.frequency != chosen.frequency and other.quality == chosen.quality
             for other in best_per_frequency
         ),

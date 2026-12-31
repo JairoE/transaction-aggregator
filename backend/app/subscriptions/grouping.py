@@ -34,6 +34,7 @@ class Grouping:
     credits: tuple[Evidence, ...]
     excluded: tuple[Excluded, ...]
     disputed_ids: tuple[str, ...]
+    as_of: date
 
 
 def compatible_price(previous: int, current: int) -> bool:
@@ -430,4 +431,5 @@ def group(rows: Sequence[Evidence], as_of: date) -> Grouping:
         selected.credits,
         tuple(sorted(excluded)),
         tuple(sorted(disputed)),
+        as_of,
     )

@@ -148,6 +148,18 @@ def test_equal_quality_across_cadences_is_exposed_as_a_tie():
     assert len(fit.unmatched) == 1
 
 
+def test_equal_quality_monthly_anchors_are_exposed_as_a_tie():
+    rows = [
+        posting(str(month), date(2026, month, 5 if month % 2 else 6))
+        for month in (1, 2, 3, 4)
+    ]
+    fit = best_fit(rows, date(2026, 4, 10))
+    assert fit is not None
+    assert fit.frequency is Frequency.MONTHLY
+    assert fit.anchor == date(2026, 1, 5)
+    assert fit.timing_tie
+
+
 def test_posting_outside_weekly_drift_stays_unmatched():
     rows = [
         posting(str(i), day)
