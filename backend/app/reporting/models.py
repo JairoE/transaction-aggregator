@@ -34,7 +34,8 @@ def _report(column: str) -> ForeignKeyConstraint:
 
 def _uuid(column: str) -> str:
     return (
-        f"length({column}) = 36 AND {column} GLOB '????????-????-????-????-????????????' "
+        f"instr({column},char(0)) = 0 AND length({column}) = 36 "
+        f"AND {column} GLOB '????????-????-????-????-????????????' "
         f"AND length(replace({column},'-','')) = 32 "
         f"AND {column} NOT GLOB '*[^0-9a-f-]*'"
     )
@@ -88,11 +89,11 @@ class Report(_Owned, Base):
         Index("ix_si_baseline", "owner_id", "slot_date", "revision"),
         CheckConstraint(_uuid("id"), name="ck_si_report_uuid"),
         CheckConstraint(
-            "(kind = 'scheduled' AND slot_date IS NOT NULL AND slot_date = period_end "
+            "instr(logical_key,char(0)) = 0 AND ((kind = 'scheduled' AND slot_date IS NOT NULL AND slot_date = period_end "
             "AND logical_key = 'scheduled/' || slot_date) OR "
             "(kind = 'manual' AND slot_date IS NULL AND substr(logical_key,1,7) = 'manual/' AND "
             + _uuid("substr(logical_key,8)")
-            + ")",
+            + "))",
             name="ck_si_report_kind",
         ),
         CheckConstraint(
