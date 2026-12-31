@@ -72,7 +72,7 @@ def upgrade() -> None:
         sa.CheckConstraint(
             "(kind = 'scheduled' AND slot_date IS NOT NULL AND slot_date = period_end AND "
             "logical_key = 'scheduled/' || slot_date) OR (kind = 'manual' AND slot_date IS NULL "
-            "AND substr(logical_key,1,7) = 'manual/' AND length(substr(logical_key,8)) = 36 AND "
+            "AND instr(logical_key,char(0)) = 0 AND substr(logical_key,1,7) = 'manual/' AND length(substr(logical_key,8)) = 36 AND "
             "substr(logical_key,8) GLOB '????????-????-????-????-????????????' AND "
             "length(replace(substr(logical_key,8),'-','')) = 32 AND substr(logical_key,8) NOT "
             "GLOB '*[^0-9a-f-]*')",
@@ -119,7 +119,7 @@ def upgrade() -> None:
             name="ck_si_report_snapshot",
         ),
         sa.CheckConstraint(
-            "length(id) = 36 AND id GLOB '????????-????-????-????-????????????' AND "
+            "instr(id,char(0)) = 0 AND length(id) = 36 AND id GLOB '????????-????-????-????-????????????' AND "
             "length(replace(id,'-','')) = 32 AND id NOT GLOB '*[^0-9a-f-]*'",
             name="ck_si_report_uuid",
         ),
@@ -202,7 +202,7 @@ def upgrade() -> None:
         sa.Column("digest", sa.LargeBinary(), nullable=False),
         sa.Column("report_id", sa.String(length=36), nullable=False),
         sa.CheckConstraint(
-            "length(id) = 36 AND id GLOB '????????-????-????-????-????????????' AND "
+            "instr(id,char(0)) = 0 AND length(id) = 36 AND id GLOB '????????-????-????-????-????????????' AND "
             "length(replace(id,'-','')) = 32 AND id NOT GLOB '*[^0-9a-f-]*'",
             name="ck_si_request_uuid",
         ),
@@ -626,11 +626,12 @@ def _protect_links() -> None:
     _reject(
         "outbox_report",
         "INSERT ON si_outbox",
-        """NEW.event_id GLOB 'report/*' AND NOT EXISTS (
+        """NEW.event_id GLOB 'report/*' AND
+            (instr(NEW.event_id,char(0)) != 0 OR NOT EXISTS (
             SELECT 1 FROM si_reports p JOIN si_runs r
               ON r.owner_id = p.owner_id AND r.local_date = p.slot_date
-            WHERE p.owner_id = NEW.owner_id AND p.id = substr(NEW.event_id,8)
-            AND p.kind = 'scheduled' AND p.revision = 1 AND r.due_at = NEW.due_at)""",
+            WHERE p.owner_id = NEW.owner_id AND NEW.event_id = 'report/' || p.id
+            AND p.kind = 'scheduled' AND p.revision = 1 AND r.due_at = NEW.due_at))""",
     )
 
     _reject(

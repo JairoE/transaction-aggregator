@@ -281,11 +281,56 @@ async def test_outbox_guard_requires_scheduled_first_revision_slot_and_consent(
         enqueue(first.id)
         with pytest.raises(sqlite3.IntegrityError):
             enqueue(first.id)
+        # SQLite string functions can stop at NUL while an event's full text
+        # remains distinct from the canonical report event.
+        for suffix in ("\x00extra", "extra"):
+            with pytest.raises(sqlite3.IntegrityError, match="si_outbox_report"):
+                enqueue(first.id + suffix)
         with pytest.raises(sqlite3.IntegrityError, match="si_outbox_identity"):
             db.execute(
                 "UPDATE si_outbox SET event_id=? WHERE event_id GLOB 'report/*'",
                 ("report/" + second.id,),
             )
+        assert not db.execute("PRAGMA foreign_key_check").fetchall()
+
+
+async def test_report_and_request_identifiers_reject_trailing_nul(database):
+    await setup_owners(database)
+    async with database.session_factory.begin() as session:
+        scheduled = await record_slot(session)
+        request = Manual(new_id())
+        manual = await persist(session, "a", prepare(previous=scheduled.id), request)
+    await database.dispose()
+    with closing(sqlite3.connect(database.engine.url.database)) as db, db:
+        db.row_factory = sqlite3.Row
+        db.execute("PRAGMA foreign_keys=ON")
+        with pytest.raises(sqlite3.IntegrityError, match="ck_si_report_uuid"):
+            clone(
+                db,
+                "si_reports",
+                manual.id,
+                id=new_id() + "\x00extra",
+                revision=2,
+                prior_revision_id=manual.id,
+            )
+        with pytest.raises(sqlite3.IntegrityError, match="ck_si_report_kind"):
+            clone(
+                db,
+                "si_reports",
+                manual.id,
+                id=new_id(),
+                revision=1,
+                prior_revision_id=None,
+                logical_key="manual/" + new_id() + "\x00extra",
+            )
+        # Isolate the UUID CHECK on this disposable database. Earlier
+        # identity and result triggers otherwise reject the altered request.
+        db.execute("DROP TRIGGER si_requests_insert")
+        db.execute("DROP TRIGGER si_requests_result")
+        with pytest.raises(sqlite3.IntegrityError, match="ck_si_request_uuid"):
+            clone(db, "si_requests", request.request_id, id=new_id() + "\x00extra")
+        assert db.execute("SELECT count(*) FROM si_reports").fetchone()[0] == 2
+        assert db.execute("SELECT count(*) FROM si_requests").fetchone()[0] == 1
         assert not db.execute("PRAGMA foreign_key_check").fetchall()
 
 
