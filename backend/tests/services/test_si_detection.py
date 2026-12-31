@@ -66,6 +66,26 @@ def test_regular_groceries_with_extra_visits_are_habitual():
     assert "unmatched_purchase" in codes(result)
 
 
+@pytest.mark.parametrize(
+    ("category", "expected"),
+    [
+        ("Bar", StreamKind.HABITUAL),
+        ("Bars & Nightlife", StreamKind.HABITUAL),
+        ("Barclays", StreamKind.UNCLASSIFIED),
+    ],
+)
+def test_bar_category_is_word_bounded_habitual_signal(category, expected):
+    rows = [
+        posting(str(i), date(2026, 1, 1) + timedelta(days=i * 7), category=category)
+        for i in range(4)
+    ]
+    rows.append(posting("extra", date(2026, 1, 10), category=category))
+
+    (result,) = predict(rows, date(2026, 1, 30))
+    assert result.kind is expected
+    assert ("habitual_category" in codes(result)) is (expected is StreamKind.HABITUAL)
+
+
 def test_known_bill_and_finite_installment_are_not_subscriptions():
     monthly = [date(2026, m, 5) for m in (1, 2, 3)]
     bills = [

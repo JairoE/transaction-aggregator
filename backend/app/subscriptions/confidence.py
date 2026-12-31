@@ -19,7 +19,8 @@ from .merchant import normalize
 _FINITE_PAYMENT = re.compile(
     r"\b(?:installment|instalment|payment|loan)\s+(\d+)\s*(?:of|/)\s*(\d+)\b"
 )
-_HABITUAL_CATEGORIES = ("grocer", "restaurant", "food", "dining", "coffee", "bar ")
+_HABITUAL_CATEGORIES = ("grocer", "restaurant", "food", "dining", "coffee")
+_HABITUAL_WORDS = frozenset(("bar", "bars"))
 _BILL_CATEGORIES = ("utilit", "bill", "rent", "insurance", "telephone", "internet")
 
 
@@ -60,6 +61,7 @@ def _kind(candidate: Candidate, fit: Fit | None) -> tuple[StreamKind, Reason | N
         return StreamKind.BILL, Reason("bill_category")
     if any(
         any(signal in category for signal in _HABITUAL_CATEGORIES)
+        or any(word in _HABITUAL_WORDS for word in category.split())
         for category in categories
     ):
         return StreamKind.HABITUAL, Reason("habitual_category")
