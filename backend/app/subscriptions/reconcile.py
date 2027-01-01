@@ -219,13 +219,46 @@ def resolve(
             if status is Lifecycle.ACTIVE and not aligned:
                 status = Lifecycle.UNSUPPORTED
 
-        expected = (
+        chosen_expected = (
             choice.expected
             if choice and choice.expected
             else prediction.expected
             if prediction
             else None
         )
+        detected_currency = (
+            prediction.expected.currency if prediction and prediction.expected else None
+        )
+        override_currency = (
+            choice.expected.currency if choice and choice.expected else None
+        )
+        override_conflict = bool(
+            detected_currency
+            and override_currency
+            and override_currency != detected_currency
+        )
+        confirmed_currency = (
+            choice.confirmed_currency if choice and choice.confirmed else None
+        )
+        confirmation_conflict = bool(
+            choice
+            and choice.confirmed
+            and detected_currency
+            and confirmed_currency != detected_currency
+        )
+        currency_conflict = override_conflict or confirmation_conflict
+        expected = None if currency_conflict else chosen_expected
+        historical_expected = (
+            prediction.expected if currency_conflict and prediction else expected
+        )
+        reasons = prediction.reasons if prediction else ()
+        if currency_conflict:
+            currency_facts = [("detected_currency", detected_currency)]
+            if override_conflict:
+                currency_facts.append(("override_currency", override_currency))
+            if confirmation_conflict:
+                currency_facts.append(("confirmed_currency", confirmed_currency))
+            reasons += (Reason("currency_conflict", tuple(currency_facts)),)
         eligible_kind = bool(
             prediction
             and (
@@ -249,8 +282,8 @@ def resolve(
             eligible_kind
             and high_or_confirmed
             and frequency is not None
-            and expected is not None
-            and expected.cents > 0
+            and historical_expected is not None
+            and historical_expected.cents > 0
             and prediction.anchor is not None
             and not prediction.duplicate_keys
             and not any(
@@ -269,6 +302,7 @@ def resolve(
             historical
             and status is Lifecycle.ACTIVE
             and aligned
+            and not currency_conflict
             and not _needs_cadence_confirmation(choice, prediction, frequency)
         )
         next_date = None
@@ -290,7 +324,7 @@ def resolve(
                 frequency,
                 next_date,
                 link.evidence_ids,
-                prediction.reasons if prediction else (),
+                reasons,
             )
         )
     return tuple(results)

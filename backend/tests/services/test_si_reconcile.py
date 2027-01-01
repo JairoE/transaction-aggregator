@@ -73,6 +73,113 @@ def test_active_high_stream_has_distinct_history_and_future_projection():
     assert resolved.next_date == date(2026, 4, 5)
 
 
+def test_foreign_currency_override_saved_before_evidence_cannot_project():
+    as_of = date(2026, 3, 10)
+    rows = tuple(
+        posting(name, date(2026, month, 5))
+        for month, name in enumerate(("jan", "feb", "mar"), start=1)
+    )
+    (detected,) = detect(group(rows, as_of), as_of, DetectionConfig())
+    assert detected.confidence is Confidence.HIGH
+    assert detected.expected == Money("USD", 1200)
+    stream = Link(
+        "stable", detected.key, detected.evidence_ids, date(2026, 3, 5), as_of
+    )
+    edited = next_settings(
+        DecisionSettings("stable"),
+        DecisionCommand(
+            "stable", 0, 0, 1, "edit", date(2026, 3, 7), expected=Money("EUR", 1800)
+        ),
+        None,
+    )
+    hydrated = DecisionSettings(
+        "stable",
+        version=edited.version,
+        effective_date=edited.effective_date,
+        expected=edited.expected,
+        confirmed=True,
+        confirmed_frequency=Frequency.MONTHLY,
+    )
+    for choice in (edited, hydrated):
+        (result,) = resolve((detected,), (choice,), (stream,), as_of)
+        assert result.lifecycle is Lifecycle.ACTIVE
+        assert result.historically_recognized
+        assert not result.included and result.next_date is None
+        assert result.expected is None
+        assert result.decision is choice
+        (conflict,) = tuple(
+            reason for reason in result.reasons if reason.code == "currency_conflict"
+        )
+        facts = dict(conflict.facts)
+        assert facts["detected_currency"] == "USD"
+        assert facts["override_currency"] == "EUR"
+
+
+def test_corrected_currency_needs_new_confirmation_even_without_override():
+    as_of = date(2026, 3, 10)
+    usd_rows = tuple(
+        posting(name, date(2026, month, 5))
+        for month, name in enumerate(("jan", "feb", "mar"), start=1)
+    )
+    cad_rows = tuple(replace(row, currency="CAD") for row in usd_rows)
+    (usd,) = detect(group(usd_rows, as_of), as_of, DetectionConfig())
+    (cad,) = detect(group(cad_rows, as_of), as_of, DetectionConfig())
+    assert usd.expected == Money("USD", 1200)
+    assert cad.expected == Money("CAD", 1200)
+    assert usd.frequency is cad.frequency is Frequency.MONTHLY
+    confirmed_usd = next_settings(
+        DecisionSettings("stable"),
+        DecisionCommand("stable", 0, 0, 1, "confirm", date(2026, 3, 6)),
+        usd,
+    )
+    usd_override = next_settings(
+        DecisionSettings("stable"),
+        DecisionCommand(
+            "stable", 0, 0, 1, "edit", date(2026, 3, 5), expected=Money("USD", 1800)
+        ),
+        usd,
+    )
+    confirmed_usd_override = next_settings(
+        usd_override,
+        DecisionCommand(
+            "stable", 0, usd_override.version, 1, "confirm", date(2026, 3, 6)
+        ),
+        usd,
+    )
+    stream = Link("stable", cad.key, cad.evidence_ids, date(2026, 3, 5), as_of)
+    edited_cad_amount = next_settings(
+        confirmed_usd,
+        DecisionCommand(
+            "stable",
+            0,
+            confirmed_usd.version,
+            1,
+            "edit",
+            date(2026, 3, 7),
+            expected=Money("CAD", 1800),
+        ),
+        cad,
+    )
+    for choice in (confirmed_usd, confirmed_usd_override, edited_cad_amount):
+        (result,) = resolve((cad,), (choice,), (stream,), as_of)
+        assert result.lifecycle is Lifecycle.ACTIVE
+        assert result.historically_recognized
+        assert not result.included and result.next_date is None
+        assert result.expected is None
+        assert any(reason.code == "currency_conflict" for reason in result.reasons)
+
+    confirmed_cad = next_settings(
+        edited_cad_amount,
+        DecisionCommand("stable", 0, edited_cad_amount.version, 1, "confirm", as_of),
+        cad,
+    )
+    (restored,) = resolve((cad,), (confirmed_cad,), (stream,), as_of)
+    assert confirmed_cad.confirmed_currency == "CAD"
+    assert restored.historically_recognized and restored.included
+    assert restored.expected == Money("CAD", 1800)
+    assert restored.next_date == date(2026, 4, 5)
+
+
 @pytest.mark.parametrize(
     ("as_of", "status"),
     (
@@ -254,6 +361,7 @@ def test_manual_frequency_override_uses_original_anchor_for_next_slot():
         expected=Money("USD", 1800),
         confirmed=True,
         confirmed_frequency=Frequency.SEMIANNUAL,
+        confirmed_currency="USD",
     )
     (resolved,) = resolve((prediction(),), (changed,), (link(),), date(2026, 3, 10))
     assert resolved.included
@@ -280,6 +388,7 @@ def test_confirmed_cadence_override_uses_chosen_deadlines(
         expected=Money("USD", 1800),
         confirmed=True,
         confirmed_frequency=Frequency.SEMIANNUAL,
+        confirmed_currency="USD",
     )
     (resolved,) = resolve(
         (prediction(),), (changed,), (link(covered_through=as_of),), as_of
@@ -409,6 +518,27 @@ def test_bare_confirmed_flag_retains_history_but_has_no_forecast_proof():
     (resolved,) = resolve((prediction(),), (choice,), (link(),), date(2026, 3, 10))
     assert resolved.historically_recognized
     assert not resolved.included and resolved.next_date is None
+
+
+def test_hydrated_confirmation_without_currency_proof_cannot_project():
+    choice = DecisionSettings(
+        "stable",
+        1,
+        date(2026, 3, 10),
+        confirmed=True,
+        confirmed_frequency=Frequency.MONTHLY,
+    )
+    (resolved,) = resolve((prediction(),), (choice,), (link(),), date(2026, 3, 10))
+    assert resolved.historically_recognized
+    assert not resolved.included and resolved.next_date is None
+    assert resolved.expected is None
+    assert (
+        Reason(
+            "currency_conflict",
+            (("detected_currency", "USD"), ("confirmed_currency", None)),
+        )
+        in resolved.reasons
+    )
 
 
 def test_prior_confirmation_does_not_follow_corrected_prediction_to_new_cadence():

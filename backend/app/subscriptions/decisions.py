@@ -100,6 +100,7 @@ class DecisionSettings:
     # forecast without cadence provenance. The last explicit confirm binds
     # the cadence that was projectable at that time.
     confirmed_frequency: Frequency | None = None
+    confirmed_currency: str | None = None
 
 
 def next_settings(
@@ -118,6 +119,12 @@ def next_settings(
         anchor = prediction.anchor if prediction else None
         if frequency is None or expected is None or anchor is None:
             raise ValueError("confirmation needs usable cadence, anchor and amount")
+        if (
+            prediction is not None
+            and prediction.expected is not None
+            and expected.currency != prediction.expected.currency
+        ):
+            raise ValueError("confirmation currency conflicts with posted evidence")
         if prediction and prediction.kind.value in ("transfer", "card_payment"):
             raise ValueError("non-spend evidence cannot be confirmed as spend")
         result = replace(
@@ -126,6 +133,7 @@ def next_settings(
             dismissed=False,
             cadence_confirmation_pending=False,
             confirmed_frequency=frequency,
+            confirmed_currency=expected.currency,
         )
     elif command.action == "dismiss":
         result = replace(current, dismissed=True)

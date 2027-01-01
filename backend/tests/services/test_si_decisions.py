@@ -68,6 +68,32 @@ def test_rename_and_amount_override_do_not_confirm_or_change_posted_evidence():
         )
 
 
+def test_confirmation_rejects_override_saved_without_evidence_in_other_currency():
+    current = next_settings(
+        DecisionSettings("stream"),
+        command("edit", expected=Money("EUR", 1800)),
+        None,
+    )
+    with pytest.raises(ValueError, match="currency"):
+        next_settings(
+            current,
+            command("confirm", decision_version=current.version),
+            prediction(),
+        )
+    matching = next_settings(
+        DecisionSettings("stream"),
+        command("edit", expected=Money("USD", 1800)),
+        None,
+    )
+    accepted = next_settings(
+        matching,
+        command("confirm", decision_version=matching.version),
+        prediction(),
+    )
+    assert accepted.confirmed
+    assert accepted.confirmed_currency == "USD"
+
+
 def test_cadence_edit_requires_fresh_confirmation_without_losing_classification():
     p = prediction(StreamKind.BILL)
     confirmed = next_settings(DecisionSettings("stream"), command("confirm"), p)
@@ -215,6 +241,7 @@ def test_historical_resolution_preserves_evidence_and_excludes_conflicts():
         expected=Money("USD", 1800),
         confirmed=True,
         confirmed_frequency=Frequency.SEMIANNUAL,
+        confirmed_currency="USD",
     )
     revised = resolve((p,), (changed,), (link,), DAY)[0]
     assert revised.included and revised.next_date == date(2026, 7, 5)
