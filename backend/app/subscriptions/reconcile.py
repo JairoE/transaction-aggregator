@@ -21,6 +21,7 @@ from app.reporting.domain import (
     Reason,
     StreamKind,
 )
+from app.reporting.money import is_supported_currency
 
 from .cadence import best_fit, slot_at
 from .confidence import assess
@@ -31,12 +32,14 @@ from .decision_store import (
     _slot_index,
     _split_prediction,
     apply_decision as _apply_decision,
+    apply_merge_exclusion_release as _apply_merge_exclusion_release,
     apply_split_source_resolution as _apply_split_source_resolution,
     settings_from_row,
 )
 from .decisions import (
     DecisionCommand,
     DecisionSettings,
+    ResolveMergeExclusionCommand,
     SplitSourceResolutionCommand,
 )
 from .detection import ALGORITHM_VERSION, DetectionConfig, Prediction, detect
@@ -796,7 +799,7 @@ async def _latest_decisions(
 
 async def _pins(
     session: AsyncSession, owner_id: str
-) -> tuple[dict[str, str], set[str], dict[str, int], set[str]]:
+) -> tuple[dict[str, str], set[str], dict[str, int], set[str], dict[str, str]]:
     rows = (
         await session.scalars(
             select(Assignment)
@@ -837,6 +840,11 @@ async def _pins(
             if row.action == "exclude" and row.decision_version in merge_versions
         },
         set(latest),
+        {
+            source_id: row.stream_id
+            for source_id, row in latest.items()
+            if row.action == "release"
+        },
     )
 
 
@@ -1715,6 +1723,29 @@ async def reconcile(
     history_by_source = {
         row.source_id: row for row in prior_evidence if row.posted_date <= prior_day
     }
+    pins, excluded, merge_excluded, manually_assigned, released = await _pins(
+        session, owner_id
+    )
+    # A release keeps the old Membership interval for audit. It no longer
+    # claims the merge survivor's identity; a new review stream may own it.
+    for source_id, old_survivor in released.items():
+        if old_survivor in prior_sources:
+            prior_sources[old_survivor].discard(source_id)
+        member = membership_by_source.get(source_id)
+        if (
+            member is not None
+            and member.stream_id != old_survivor
+            and member.valid_from <= prior_generation
+            and source_id in history_by_source
+            and source_id in by_source
+            and not _same_versioned_facts(
+                history_by_source[source_id], by_source[source_id]
+            )
+        ):
+            # Once a release has drained into a new stream, another bank
+            # correction needs its own choice. Its prior confirmation cannot
+            # silently authorize the corrected charge or restore a duplicate.
+            raise Conflict("released source evidence changed")
     prior_expected = _prior_detected_expected(
         prior_evidence, prior_day, state.config_version or "1"
     )
@@ -1757,7 +1788,6 @@ async def reconcile(
         for stream in streams
         if stream.status != "merged"
     ]
-    pins, excluded, merge_excluded, manually_assigned = await _pins(session, owner_id)
     await _guard_corrected_merge_exclusions(
         session, owner_id, merge_excluded, set(assigned_sources), by_source
     )
@@ -1864,6 +1894,40 @@ async def reconcile(
         by_source,
         as_of,
     )
+    for prediction in effective_predictions:
+        sources = set(prediction.evidence_ids)
+        released_sources = sources.intersection(released)
+        if not released_sources:
+            continue
+        survivors = {released[source] for source in released_sources}
+        if len(survivors) != 1 or any(
+            source in pins or source in excluded
+            for source in sources - released_sources
+        ):
+            raise Conflict("released duplicate rejoined another plan")
+        survivor_id = next(iter(survivors))
+        canonical = [
+            by_source[source]
+            for source, target in pins.items()
+            if target == survivor_id and source in by_source
+        ]
+        chosen = [identify(_evidence(by_source[source])) for source in sources]
+        original = [identify(_evidence(row)) for row in canonical]
+        if (
+            len(canonical) < 2
+            or any(merchant is None for merchant in (*chosen, *original))
+            or len({merchant.key for merchant in chosen if merchant}) != 1
+            or len({merchant.key for merchant in original if merchant}) != 1
+            or any(
+                current.key == prior.key
+                or (current.entity_id and current.entity_id == prior.entity_id)
+                or (current.name and current.name == prior.name)
+                for current in chosen
+                for prior in original
+                if current and prior
+            )
+        ):
+            raise Conflict("released duplicate rejoined canonical merchant")
     effective_by_key = {
         prediction.key: prediction for prediction in effective_predictions
     }
@@ -1924,6 +1988,22 @@ async def reconcile(
         )
         baseline_generation = baseline_marker[0] if baseline_marker else None
         sources = set(prediction.evidence_ids)
+        released_review = bool(sources.intersection(released))
+        if (
+            released_review
+            and stream is not None
+            and stream.id in set(released.values())
+        ):
+            raise Conflict("released duplicate still claims merge survivor")
+        release_confirmed = bool(
+            released_review
+            and stream is not None
+            and (choice := decisions.get(stream.id)) is not None
+            and choice.confirmed
+            and choice.confirmed_frequency is not None
+            and is_supported_currency(choice.confirmed_currency)
+            and type(choice.confirmed_anchor) is date
+        )
         restored = False
         if (
             stream is not None
@@ -1970,7 +2050,9 @@ async def reconcile(
             bool(
                 (match.conflicts or match.prediction_key in mixed_merchants)
                 or (
-                    had_conflict and not all(source_id in pins for source_id in sources)
+                    had_conflict
+                    and not released_review
+                    and not all(source_id in pins for source_id in sources)
                 )
             )
             and not restored
@@ -2016,6 +2098,16 @@ async def reconcile(
                 expected=None,
                 next_date=None,
                 reasons=prediction.reasons + (reason,),
+            )
+        if released_review and not release_confirmed:
+            # Release is a request to review corrected evidence, not consent
+            # to count a second recurring plan. Confirmation is separate.
+            prediction = replace(
+                prediction,
+                confidence=Confidence.POSSIBLE,
+                expected=None,
+                next_date=None,
+                reasons=prediction.reasons + (Reason("identity_conflict"),),
             )
         if stream is None:
             stream = Stream(owner_id=owner_id, id=new_id())
@@ -2177,6 +2269,18 @@ async def apply_split_source_resolution(
     """Record one exact owner pin or exclusion while a split awaits a drain."""
     try:
         return await _apply_split_source_resolution(session, owner_id, command)
+    except DecisionConflict as exc:
+        raise Conflict(str(exc)) from exc
+    except DecisionNotFound as exc:
+        raise NotFound(str(exc)) from exc
+
+
+async def apply_merge_exclusion_release(
+    session: AsyncSession, owner_id: str, command: ResolveMergeExclusionCommand
+) -> StreamVersion:
+    """Release corrected duplicate versions for a separate money-null review."""
+    try:
+        return await _apply_merge_exclusion_release(session, owner_id, command)
     except DecisionConflict as exc:
         raise Conflict(str(exc)) from exc
     except DecisionNotFound as exc:
