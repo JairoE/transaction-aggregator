@@ -1243,6 +1243,56 @@ async def _guard_corrected_merge_exclusions(
             raise Conflict("excluded source evidence changed; owner review required")
 
 
+async def _guard_changed_split_returns(
+    session: AsyncSession,
+    owner_id: str,
+    prior_generation: int,
+    decision_version: int,
+    split_ids: set[str],
+    memberships: Sequence[Membership],
+    raw_sources: set[str],
+    previous: dict[str, EvidenceRow],
+    current: dict[str, EvidenceRow],
+) -> None:
+    """A split child cannot inherit consent from a changed return after absence.
+
+    The immediately prior processed generation has no facts for an absent
+    Source. Its latest historical Membership start proves one exact set of
+    facts was reconciled to this split child. Later bank versions may have
+    existed without ever being processed, so they cannot establish a new
+    confirmation baseline.
+    """
+    returning = (raw_sources & current.keys()) - previous.keys()
+    if not split_ids or not returning:
+        return
+    latest: dict[str, Membership] = {}
+    for row in memberships:
+        if row.source_id not in returning or row.valid_from > prior_generation:
+            continue
+        prior = latest.get(row.source_id)
+        if prior is None or row.valid_from > prior.valid_from:
+            latest[row.source_id] = row
+    baselines: dict[int, dict[str, EvidenceRow]] = {}
+    for source_id in sorted(returning):
+        membership = latest.get(source_id)
+        if membership is None or membership.stream_id not in split_ids:
+            continue
+        generation = membership.valid_from
+        if generation not in baselines:
+            baselines[generation] = {
+                row.source_id: row
+                for row in await load_evidence(
+                    session,
+                    owner_id,
+                    generation,
+                    decision_version=decision_version,
+                )
+            }
+        baseline = baselines[generation].get(source_id)
+        if baseline is None or not _same_versioned_facts(current[source_id], baseline):
+            raise Conflict("split source evidence changed; owner review required")
+
+
 def _unique_future_split_target(
     source: EvidenceRow,
     pinned_rows: dict[str, list[EvidenceRow]],
@@ -1596,6 +1646,17 @@ async def reconcile(
         & {stream.id for stream in streams if stream.status != "merged"}
         if families
         else set()
+    )
+    await _guard_changed_split_returns(
+        session,
+        owner_id,
+        prior_generation,
+        state.decision_version,
+        active_split_ids,
+        all_memberships,
+        set(assigned_sources),
+        history_by_source,
+        by_source,
     )
     for source_id, membership in membership_by_source.items():
         if (

@@ -6,7 +6,7 @@ import pytest
 from sqlalchemy import func, select, text
 from sqlalchemy.exc import IntegrityError
 
-from app.models import BankConnection, CardAccount
+from app.models import BankConnection, CardAccount, Transaction
 from app.reporting.domain import Frequency, Money
 from app.subscriptions.decisions import DecisionCommand, SplitPart
 from app.subscriptions.models import (
@@ -418,6 +418,230 @@ async def test_corrected_source_keeps_its_child_and_loses_unsafe_money(
         assert membership.stream_id == created.id
 
 
+@pytest.mark.parametrize(
+    ("merchant", "amount", "absences", "blocked"),
+    (
+        ("Other Vendor", 5000, 1, True),
+        ("Other Vendor", 1200, 1, True),
+        ("Studio", 5000, 2, True),
+        ("Studio", 1200, 1, False),
+    ),
+)
+@pytest.mark.asyncio
+async def test_split_child_return_after_absence_requires_original_bank_facts(
+    sample, database, merchant, amount, absences, blocked
+):
+    created = await _seed_weekly(sample)
+    async with database.session() as session:
+        children = await apply_decision(session, "a", _command(created))
+        await session.commit()
+    async with database.session() as session:
+        await reconcile(session, "a", 2, AS_OF, await detected(session, 2, AS_OF))
+        await session.commit()
+
+    cutoff = date(2026, 2, 17)
+    for absent_generation in range(3, 3 + absences):
+        async with database.session() as session:
+            if absent_generation == 3:
+                for version_id in EVEN:
+                    prior = await session.get(EvidenceVersion, ("a", version_id))
+                    prior.valid_to = 3
+            state = await session.scalar(select(State).where(State.owner_id == "a"))
+            state.generation = absent_generation
+            await session.commit()
+        async with database.session() as session:
+            await reconcile(
+                session,
+                "a",
+                absent_generation,
+                cutoff,
+                await detected(session, absent_generation, cutoff),
+            )
+            await session.commit()
+
+    return_generation = 3 + absences
+    async with database.session() as session:
+        retained_before = await session.get(Stream, ("a", created.id))
+        retained_snapshot = (
+            retained_before.status,
+            retained_before.expected_cents,
+            retained_before.next_date,
+            retained_before.version,
+        )
+        before = tuple(
+            [
+                await _count(session, model)
+                for model in (Stream, Membership, Decision, Assignment, Lineage)
+            ]
+        )
+        for version_id in EVEN:
+            old = await session.get(EvidenceVersion, ("a", version_id))
+            source_id = old.source_id
+            tx = await session.get(Transaction, "tx-" + source_id)
+            tx.amount_cents = amount
+            tx.name = merchant
+            session.add(
+                EvidenceVersion(
+                    owner_id="a",
+                    id="returned-" + source_id,
+                    source_id=source_id,
+                    valid_from=return_generation,
+                    connection_id=old.connection_id,
+                    card_id=old.card_id,
+                    institution_id=old.institution_id,
+                    posted_date=old.posted_date,
+                    amount_cents=amount,
+                    currency=old.currency,
+                    currency_source=old.currency_source,
+                    merchant_id=f"entity-{merchant.lower().replace(' ', '-')}",
+                    merchant=merchant,
+                    descriptor=merchant,
+                    category=old.category,
+                    observed_at=old.observed_at,
+                )
+            )
+        state = await session.scalar(select(State).where(State.owner_id == "a"))
+        state.generation = return_generation
+        await session.commit()
+
+    async with database.session() as session:
+        raw = await detected(session, return_generation, cutoff)
+        if merchant == "Other Vendor" and amount == 5000:
+            assert any(p.expected == Money("USD", 5000) for p in raw)
+        if blocked:
+            with pytest.raises(Conflict, match="split source evidence changed"):
+                await reconcile(session, "a", return_generation, cutoff, raw)
+            await session.rollback()
+        else:
+            await reconcile(session, "a", return_generation, cutoff, raw)
+            await session.commit()
+
+    async with database.session() as session:
+        state = await session.scalar(select(State).where(State.owner_id == "a"))
+        retained = await session.get(Stream, ("a", created.id))
+        sibling = await session.get(Stream, ("a", children[1].id))
+        assert (state.generation, state.decision_version) == (return_generation, 2)
+        assert state.processed_generation == (
+            return_generation - 1 if blocked else return_generation
+        )
+        assert retained.id != sibling.id
+        assert sibling.expected_cents == 1200
+        if blocked:
+            assert (
+                retained.status,
+                retained.expected_cents,
+                retained.next_date,
+                retained.version,
+            ) == retained_snapshot
+            assert retained.status == "unsupported" and retained.next_date is None
+        else:
+            assert retained.expected_cents == 1200 and retained.status == "active"
+        counts = tuple(
+            [
+                await _count(session, model)
+                for model in (Stream, Membership, Decision, Assignment, Lineage)
+            ]
+        )
+        if blocked:
+            assert counts == before
+        else:
+            assert counts == (2, before[1] + 3, 2, 6, 1)
+            versions = (retained.version, sibling.version)
+            await reconcile(
+                session,
+                "a",
+                return_generation,
+                cutoff,
+                await detected(session, return_generation, cutoff),
+            )
+            await session.commit()
+            assert (retained.version, sibling.version) == versions
+            assert counts == tuple(
+                [
+                    await _count(session, model)
+                    for model in (Stream, Membership, Decision, Assignment, Lineage)
+                ]
+            )
+
+
+@pytest.mark.asyncio
+async def test_direct_complete_split_child_correction_keeps_identity_without_money(
+    sample, database
+):
+    created = await _seed_weekly(sample)
+    async with database.session() as session:
+        children = await apply_decision(session, "a", _command(created))
+        await session.commit()
+    async with database.session() as session:
+        await reconcile(session, "a", 2, AS_OF, await detected(session, 2, AS_OF))
+        await session.commit()
+    async with database.session() as session:
+        for version_id in EVEN:
+            old = await session.get(EvidenceVersion, ("a", version_id))
+            old.valid_to = 3
+            source_id = old.source_id
+            tx = await session.get(Transaction, "tx-" + source_id)
+            tx.name = "Other Vendor"
+            tx.amount_cents = 5000
+            session.add(
+                EvidenceVersion(
+                    owner_id="a",
+                    id="direct-" + source_id,
+                    source_id=source_id,
+                    valid_from=3,
+                    connection_id=old.connection_id,
+                    card_id=old.card_id,
+                    institution_id=old.institution_id,
+                    posted_date=old.posted_date,
+                    amount_cents=5000,
+                    currency=old.currency,
+                    currency_source=old.currency_source,
+                    merchant_id="entity-other-vendor",
+                    merchant="Other Vendor",
+                    descriptor="Other Vendor",
+                    category=old.category,
+                    observed_at=old.observed_at,
+                )
+            )
+        state = await session.scalar(select(State).where(State.owner_id == "a"))
+        state.generation = 3
+        await session.commit()
+    async with database.session() as session:
+        raw = await detected(session, 3, date(2026, 2, 17))
+        assert any(p.expected == Money("USD", 5000) for p in raw)
+        await reconcile(session, "a", 3, date(2026, 2, 17), raw)
+        await session.commit()
+    async with database.session() as session:
+        state = await session.scalar(select(State).where(State.owner_id == "a"))
+        retained = await session.get(Stream, ("a", created.id))
+        sibling = await session.get(Stream, ("a", children[1].id))
+        assert (
+            state.generation,
+            state.processed_generation,
+            state.decision_version,
+        ) == (
+            3,
+            3,
+            2,
+        )
+        assert retained.expected_cents is None and retained.next_date is None
+        assert sibling.expected_cents == 1200
+        assert (await _count(session, Decision), await _count(session, Assignment)) == (
+            2,
+            6,
+        )
+        assert await _count(session, Lineage) == 1
+        for source_id in ("weekly-0", "weekly-2", "weekly-4"):
+            membership = await session.scalar(
+                select(Membership).where(
+                    Membership.owner_id == "a",
+                    Membership.source_id == source_id,
+                    Membership.valid_to.is_(None),
+                )
+            )
+            assert membership.stream_id == created.id
+
+
 @pytest.mark.asyncio
 async def test_unique_future_source_joins_only_its_split_child(sample, database):
     created = await _seed_weekly(sample)
@@ -727,6 +951,94 @@ async def test_corrected_auto_routed_source_stays_with_money_null_child(
         other = await session.get(Stream, ("a", children[1].id))
         assert retained.expected_cents is None and retained.next_date is None
         assert other.expected_cents == 1200
+        assert await _count(session, Assignment) == 6
+
+
+@pytest.mark.asyncio
+async def test_auto_routed_split_source_cannot_return_changed_after_absence(
+    sample, database
+):
+    created = await _seed_weekly(sample)
+    async with database.session() as session:
+        children = await apply_decision(session, "a", _command(created))
+        await session.commit()
+    async with database.session() as session:
+        await reconcile(session, "a", 2, AS_OF, await detected(session, 2, AS_OF))
+        await session.commit()
+    cutoff = date(2026, 2, 17)
+    async with database.session() as session:
+        await add_charge(session, "weekly-new", date(2026, 2, 16), start=3)
+        state = await session.scalar(select(State).where(State.owner_id == "a"))
+        state.generation = 3
+        await session.commit()
+    async with database.session() as session:
+        await reconcile(session, "a", 3, cutoff, await detected(session, 3, cutoff))
+        membership = await session.scalar(
+            select(Membership).where(
+                Membership.owner_id == "a",
+                Membership.source_id == "weekly-new",
+                Membership.valid_to.is_(None),
+            )
+        )
+        assert membership.stream_id == created.id
+        await session.commit()
+    async with database.session() as session:
+        prior = await session.get(EvidenceVersion, ("a", "version-weekly-new"))
+        prior.valid_to = 4
+        state = await session.scalar(select(State).where(State.owner_id == "a"))
+        state.generation = 4
+        await session.commit()
+    async with database.session() as session:
+        await reconcile(session, "a", 4, cutoff, await detected(session, 4, cutoff))
+        await session.commit()
+    async with database.session() as session:
+        prior = await session.get(EvidenceVersion, ("a", "version-weekly-new"))
+        tx = await session.get(Transaction, "tx-weekly-new")
+        tx.name = "Other Vendor"
+        tx.amount_cents = 5000
+        session.add(
+            EvidenceVersion(
+                owner_id="a",
+                id="returned-weekly-new",
+                source_id="weekly-new",
+                valid_from=5,
+                connection_id=prior.connection_id,
+                card_id=prior.card_id,
+                institution_id=prior.institution_id,
+                posted_date=prior.posted_date,
+                amount_cents=5000,
+                currency=prior.currency,
+                currency_source=prior.currency_source,
+                merchant_id="entity-other-vendor",
+                merchant="Other Vendor",
+                descriptor="Other Vendor",
+                category=prior.category,
+                observed_at=prior.observed_at,
+            )
+        )
+        state = await session.scalar(select(State).where(State.owner_id == "a"))
+        state.generation = 5
+        await session.commit()
+    async with database.session() as session:
+        raw = await detected(session, 5, cutoff)
+        assert any("weekly-new" in prediction.evidence_ids for prediction in raw)
+        with pytest.raises(Conflict, match="split source evidence changed"):
+            await reconcile(session, "a", 5, cutoff, raw)
+        await session.rollback()
+    async with database.session() as session:
+        state = await session.scalar(select(State).where(State.owner_id == "a"))
+        retained = await session.get(Stream, ("a", created.id))
+        sibling = await session.get(Stream, ("a", children[1].id))
+        assert (
+            state.generation,
+            state.processed_generation,
+            state.decision_version,
+        ) == (
+            5,
+            4,
+            2,
+        )
+        assert retained.expected_cents == sibling.expected_cents == 1200
         assert await _count(session, Assignment) == 6
 
 
