@@ -1,0 +1,149 @@
+"""Manual disposition cannot silently change money or classification."""
+
+from dataclasses import replace
+from datetime import date
+
+import pytest
+
+from app.reporting.domain import (
+    Confidence,
+    Frequency,
+    Lifecycle,
+    Money,
+    Reason,
+    StreamKind,
+)
+from app.subscriptions.decisions import DecisionCommand, DecisionSettings, next_settings
+from app.subscriptions.detection import Prediction
+from app.subscriptions.reconcile import Link, resolve
+
+
+DAY = date(2026, 3, 10)
+
+
+def prediction(kind=StreamKind.SUBSCRIPTION, *, expected=Money("USD", 1200)):
+    return Prediction(
+        "key",
+        ("a", "b", "c"),
+        kind,
+        Frequency.MONTHLY,
+        date(2026, 1, 5),
+        Confidence.PROBABLE,
+        expected,
+        date(2026, 4, 5),
+        (),
+        (),
+        "1",
+        "1",
+    )
+
+
+def command(action, *, decision_version=0, **options):
+    return DecisionCommand("stream", 1, decision_version, 1, action, DAY, **options)
+
+
+def test_confirmation_requires_projectable_evidence_and_never_promotes_payment():
+    original = DecisionSettings("stream")
+    assert next_settings(original, command("confirm"), prediction()).confirmed
+    with pytest.raises(ValueError, match="cadence"):
+        next_settings(original, command("confirm"), prediction(expected=None))
+    with pytest.raises(ValueError, match="non-spend"):
+        next_settings(original, command("confirm"), prediction(StreamKind.CARD_PAYMENT))
+
+
+def test_rename_and_amount_override_do_not_confirm_or_change_posted_evidence():
+    original = DecisionSettings("stream")
+    renamed = next_settings(
+        original,
+        command("edit", name="  Personal name  ", expected=Money("USD", 1800)),
+        prediction(),
+    )
+    assert renamed.name == "Personal name"
+    assert renamed.expected == Money("USD", 1800)
+    assert not renamed.confirmed
+    assert renamed.version == 1
+    with pytest.raises(ValueError, match="currency"):
+        next_settings(
+            original, command("edit", expected=Money("CAD", 1800)), prediction()
+        )
+
+
+def test_dismiss_restore_and_cancel_preserve_previous_corrections():
+    original = DecisionSettings(
+        "stream", name="Manual", expected=Money("USD", 1800), confirmed=True
+    )
+    dismissed = next_settings(original, command("dismiss"), prediction())
+    assert dismissed.dismissed and dismissed.name == "Manual"
+    restored = next_settings(
+        dismissed, command("restore", decision_version=dismissed.version), prediction()
+    )
+    assert not restored.dismissed and restored.confirmed
+    canceled = next_settings(
+        restored, command("cancel", decision_version=restored.version), prediction()
+    )
+    assert canceled.canceled_on == DAY and canceled.expected == Money("USD", 1800)
+    assert (
+        next_settings(
+            canceled,
+            command("restore", decision_version=canceled.version),
+            prediction(),
+        ).canceled_on
+        is None
+    )
+
+
+def test_owner_decision_fence_cannot_precede_stream_version():
+    current = DecisionSettings("stream", version=4)
+    with pytest.raises(ValueError, match="stale decision version"):
+        next_settings(current, command("dismiss", decision_version=3), prediction())
+    changed = next_settings(
+        current, command("dismiss", decision_version=6), prediction()
+    )
+    assert changed.version == 7 and changed.dismissed
+
+
+def test_command_rejects_unknown_action_and_negative_owner_fence():
+    with pytest.raises(ValueError, match="unknown decision action"):
+        command("activate")
+    with pytest.raises(ValueError, match="invalid decision fence"):
+        command("dismiss", decision_version=-1)
+
+
+def test_edit_rejects_zero_estimate_and_empty_display_name():
+    current = DecisionSettings("stream")
+    with pytest.raises(ValueError, match="expected amount must be positive"):
+        next_settings(current, command("edit", expected=Money("USD", 0)), prediction())
+    with pytest.raises(ValueError, match="invalid display name"):
+        next_settings(current, command("edit", name="   "), prediction())
+
+
+def test_historical_resolution_preserves_evidence_and_excludes_conflicts():
+    p = prediction()
+    link = Link("stream", p.key, p.evidence_ids, date(2026, 3, 5), DAY)
+    assert not resolve((p,), (), (link,), DAY)[0].included
+    confirmed = DecisionSettings("stream", 1, DAY, confirmed=True)
+    accepted = resolve((p,), (confirmed,), (link,), DAY)[0]
+    assert accepted.included and accepted.historically_recognized
+    assert accepted.expected == Money("USD", 1200)
+    canceled = DecisionSettings("stream", 2, DAY, confirmed=True, canceled_on=DAY)
+    closed = resolve((p,), (confirmed, canceled), (link,), DAY)[0]
+    assert closed.lifecycle is Lifecycle.CANCELED
+    assert not closed.included and closed.historically_recognized
+    assert closed.evidence_ids == p.evidence_ids
+    future = DecisionSettings("stream", 3, date(2026, 4, 1), dismissed=True)
+    assert resolve((p,), (confirmed, future), (link,), DAY)[0].included
+    disputed = replace(p, reasons=(Reason("possible_duplicate"),))
+    assert not resolve((disputed,), (confirmed,), (link,), DAY)[0].included
+    payment = prediction(StreamKind.CARD_PAYMENT)
+    assert not resolve((payment,), (confirmed,), (link,), DAY)[0].included
+    changed = DecisionSettings(
+        "stream",
+        2,
+        DAY,
+        frequency=Frequency.SEMIANNUAL,
+        expected=Money("USD", 1800),
+        confirmed=True,
+    )
+    revised = resolve((p,), (changed,), (link,), DAY)[0]
+    assert revised.included and revised.next_date == date(2026, 7, 5)
+    assert revised.expected == Money("USD", 1800)

@@ -1,0 +1,240 @@
+"""Pure owner choices and forecast eligibility over detected streams.
+
+The database-backed reconciliation and command writer are added in later
+SI-03B changes. This module does not read mutable state or the clock.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from datetime import date, timedelta
+from typing import Sequence
+
+from app.reporting.domain import (
+    Confidence,
+    Frequency,
+    Lifecycle,
+    Money,
+    Reason,
+    StreamKind,
+)
+
+from .cadence import slot_at
+from .decisions import DecisionSettings
+from .detection import Prediction
+from .lifecycle import LifecycleEvidence, lifecycle
+
+
+_DRIFT_DAYS = {
+    Frequency.WEEKLY: 2,
+    Frequency.BIWEEKLY: 2,
+    Frequency.MONTHLY: 4,
+    Frequency.QUARTERLY: 4,
+    Frequency.SEMIANNUAL: 4,
+    Frequency.ANNUAL: 7,
+}
+_EXCLUSION_REASONS = frozenset(
+    {
+        "disputed_evidence",
+        "possible_duplicate",
+        "ambiguous_merchant",
+        "concurrent_phases",
+        "concurrent_amounts",
+        "ambiguous_card_change",
+        "identity_conflict",
+        "manual_exclusion",
+        "uncertain_currency",
+    }
+)
+
+
+@dataclass(frozen=True, slots=True)
+class Link:
+    stream_id: str
+    prediction_key: str | None
+    evidence_ids: tuple[str, ...]
+    last_posted: date | None = None
+    covered_through: date | None = None
+    source_ready: bool = True
+    survivor_id: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class Resolved:
+    stream_id: str
+    prediction: Prediction | None
+    decision: DecisionSettings | None
+    lifecycle: Lifecycle
+    included: bool
+    historically_recognized: bool
+    expected: Money | None
+    frequency: Frequency | None
+    next_date: date | None
+    evidence_ids: tuple[str, ...]
+    reasons: tuple[Reason, ...]
+
+
+def _aligned_last_posting(
+    anchor: date | None, frequency: Frequency | None, last_posted: date | None
+) -> bool:
+    """Require an observed last slot before projecting from its cadence."""
+    if anchor is None or frequency is None or last_posted is None:
+        return False
+    drift = _DRIFT_DAYS[frequency]
+    for index in range(10_000):
+        try:
+            slot = slot_at(anchor, frequency, index)
+        except (OverflowError, ValueError):
+            break
+        if abs((slot - last_posted).days) <= drift:
+            return True
+        if slot > last_posted + timedelta(days=drift):
+            break
+    return False
+
+
+def _next_future_slot(anchor: date, frequency: Frequency, as_of: date) -> date | None:
+    for index in range(10_000):
+        try:
+            slot = slot_at(anchor, frequency, index)
+        except (OverflowError, ValueError):
+            return None
+        if slot > as_of:
+            return slot
+    return None
+
+
+def resolve(
+    predictions: Sequence[Prediction],
+    decisions: Sequence[DecisionSettings],
+    links: Sequence[Link],
+    as_of: date,
+) -> tuple[Resolved, ...]:
+    """Overlay owner choices without modifying evidence or past reports."""
+    by_key = {item.key: item for item in predictions}
+    if len(by_key) != len(predictions):
+        raise ValueError("duplicate prediction key")
+    if len({link.stream_id for link in links}) != len(links):
+        raise ValueError("duplicate stream link")
+    active_keys = [link.prediction_key for link in links if not link.survivor_id]
+    keys = [key for key in active_keys if key is not None]
+    if len(set(keys)) != len(keys):
+        raise ValueError("prediction assigned to multiple streams")
+
+    latest: dict[str, DecisionSettings] = {}
+    for decision in decisions:
+        if decision.effective_date is not None and decision.effective_date > as_of:
+            continue
+        prior = latest.get(decision.stream_id)
+        if prior is None or decision.version > prior.version:
+            latest[decision.stream_id] = decision
+
+    results = []
+    for link in sorted(links, key=lambda item: item.stream_id):
+        prediction = by_key.get(link.prediction_key)
+        choice = latest.get(link.stream_id)
+        aligned = bool(
+            prediction
+            and _aligned_last_posting(
+                prediction.anchor, prediction.frequency, link.last_posted
+            )
+        )
+        if link.survivor_id:
+            status = Lifecycle.MERGED
+        elif choice and choice.dismissed:
+            status = Lifecycle.DISMISSED
+        elif choice and choice.canceled_on and choice.canceled_on <= as_of:
+            status = Lifecycle.CANCELED
+        elif prediction is None:
+            status = Lifecycle.UNSUPPORTED
+        else:
+            status = lifecycle(
+                LifecycleEvidence(
+                    prediction.anchor,
+                    prediction.frequency,
+                    link.last_posted,
+                    link.covered_through,
+                    link.source_ready,
+                ),
+                as_of,
+            )
+            if status is Lifecycle.ACTIVE and not aligned:
+                status = Lifecycle.UNSUPPORTED
+
+        expected = (
+            choice.expected
+            if choice and choice.expected
+            else prediction.expected
+            if prediction
+            else None
+        )
+        frequency = (
+            choice.frequency
+            if choice and choice.frequency
+            else prediction.frequency
+            if prediction
+            else None
+        )
+        eligible_kind = bool(
+            prediction
+            and (
+                prediction.kind is StreamKind.SUBSCRIPTION
+                or (
+                    choice
+                    and choice.confirmed
+                    and prediction.kind
+                    not in (StreamKind.TRANSFER, StreamKind.CARD_PAYMENT)
+                )
+            )
+        )
+        high_or_confirmed = bool(
+            prediction
+            and (
+                prediction.confidence is Confidence.HIGH
+                or (choice and choice.confirmed)
+            )
+        )
+        financially_supported = bool(
+            eligible_kind
+            and high_or_confirmed
+            and frequency is not None
+            and expected is not None
+            and expected.cents > 0
+            and prediction.anchor is not None
+            and not prediction.duplicate_keys
+            and not any(
+                reason.code in _EXCLUSION_REASONS for reason in prediction.reasons
+            )
+        )
+        historical = bool(
+            financially_supported
+            and prediction is not None
+            and prediction.evidence_ids
+            and link.evidence_ids
+            and link.last_posted is not None
+            and status not in (Lifecycle.DISMISSED, Lifecycle.MERGED)
+        )
+        included = bool(historical and status is Lifecycle.ACTIVE and aligned)
+        next_date = None
+        if included and prediction and frequency:
+            if frequency == prediction.frequency:
+                if prediction.next_date is not None and prediction.next_date > as_of:
+                    next_date = prediction.next_date
+            else:
+                next_date = _next_future_slot(prediction.anchor, frequency, as_of)
+        results.append(
+            Resolved(
+                link.stream_id,
+                prediction,
+                choice,
+                status,
+                included,
+                historical,
+                expected,
+                frequency,
+                next_date,
+                link.evidence_ids,
+                prediction.reasons if prediction else (),
+            )
+        )
+    return tuple(results)

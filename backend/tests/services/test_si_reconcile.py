@@ -1,0 +1,250 @@
+"""Pure resolution keeps historical recognition separate from forecasts."""
+
+from dataclasses import replace
+from datetime import date
+
+import pytest
+
+from app.reporting.domain import (
+    Confidence,
+    Frequency,
+    Lifecycle,
+    Money,
+    Reason,
+    StreamKind,
+)
+from app.subscriptions.decisions import DecisionSettings
+from app.subscriptions.detection import Prediction
+from app.subscriptions.reconcile import Link, resolve
+
+
+def prediction(
+    *,
+    key: str = "candidate",
+    confidence: Confidence = Confidence.HIGH,
+    kind: StreamKind = StreamKind.SUBSCRIPTION,
+) -> Prediction:
+    return Prediction(
+        key,
+        ("jan", "feb", "mar"),
+        kind,
+        Frequency.MONTHLY,
+        date(2026, 1, 5),
+        confidence,
+        Money("USD", 1200),
+        date(2026, 4, 5),
+        (),
+        (),
+        "2",
+        "1",
+    )
+
+
+def link(
+    *,
+    key: str | None = "candidate",
+    last_posted: date = date(2026, 3, 5),
+    covered_through: date = date(2026, 3, 10),
+    source_ready: bool = True,
+) -> Link:
+    return Link(
+        "stable",
+        key,
+        ("jan", "feb", "mar"),
+        last_posted,
+        covered_through,
+        source_ready,
+    )
+
+
+def test_active_high_stream_has_distinct_history_and_future_projection():
+    (resolved,) = resolve((prediction(),), (), (link(),), date(2026, 3, 10))
+    assert resolved.stream_id == "stable"
+    assert resolved.lifecycle is Lifecycle.ACTIVE
+    assert resolved.historically_recognized
+    assert resolved.included
+    assert resolved.expected == Money("USD", 1200)
+    assert resolved.next_date == date(2026, 4, 5)
+
+
+@pytest.mark.parametrize(
+    ("as_of", "status"),
+    (
+        (date(2026, 4, 10), Lifecycle.LATE),
+        (date(2026, 5, 10), Lifecycle.POSSIBLY_CANCELED),
+    ),
+)
+def test_healthy_covered_misses_keep_history_but_end_forward_totals(as_of, status):
+    (resolved,) = resolve((prediction(),), (), (link(covered_through=as_of),), as_of)
+    assert resolved.lifecycle is status
+    assert resolved.historically_recognized
+    assert not resolved.included
+    assert resolved.next_date is None
+
+
+def test_incomplete_or_unready_source_never_projects_an_overdue_slot():
+    as_of = date(2026, 5, 10)
+    stale = resolve((prediction(),), (), (link(),), as_of)[0]
+    unready = resolve(
+        (prediction(),), (), (link(covered_through=as_of, source_ready=False),), as_of
+    )[0]
+    assert stale.lifecycle is Lifecycle.UNSUPPORTED
+    assert unready.lifecycle is Lifecycle.UNSUPPORTED
+    assert not stale.included and stale.next_date is None
+    assert not unready.included and unready.next_date is None
+    assert stale.historically_recognized
+    assert unready.historically_recognized
+
+
+def test_removed_evidence_cannot_be_recognized_from_a_stale_prediction():
+    empty_link = replace(link(), evidence_ids=(), last_posted=None)
+    (resolved,) = resolve((prediction(),), (), (empty_link,), date(2026, 3, 10))
+    assert resolved.lifecycle is Lifecycle.UNSUPPORTED
+    assert not resolved.historically_recognized
+    assert not resolved.included
+
+
+@pytest.mark.parametrize("field", ("anchor", "frequency"))
+def test_missing_cadence_input_becomes_unsupported_and_cannot_project(field):
+    invalid = replace(prediction(), **{field: None})
+    (resolved,) = resolve((invalid,), (), (link(),), date(2026, 3, 10))
+    assert resolved.lifecycle is Lifecycle.UNSUPPORTED
+    assert not resolved.included and resolved.next_date is None
+
+
+def test_unaligned_last_purchase_is_unsupported_and_cannot_project():
+    (resolved,) = resolve(
+        (prediction(),),
+        (),
+        (link(last_posted=date(2026, 3, 20), covered_through=date(2026, 3, 25)),),
+        date(2026, 3, 25),
+    )
+    assert resolved.lifecycle is Lifecycle.UNSUPPORTED
+    assert not resolved.included and resolved.next_date is None
+
+
+def test_past_due_slot_is_never_rolled_forward_while_inside_jitter():
+    (resolved,) = resolve(
+        (prediction(),),
+        (),
+        (link(covered_through=date(2026, 4, 6)),),
+        date(2026, 4, 6),
+    )
+    assert resolved.lifecycle is Lifecycle.ACTIVE
+    assert resolved.included
+    assert resolved.next_date is None
+
+
+def test_confirmed_probable_bill_is_projectable_but_card_payment_is_not():
+    probable_bill = prediction(confidence=Confidence.PROBABLE, kind=StreamKind.BILL)
+    confirmed = DecisionSettings("stable", 1, date(2026, 3, 10), confirmed=True)
+    (accepted,) = resolve((probable_bill,), (confirmed,), (link(),), date(2026, 3, 10))
+    assert accepted.included and accepted.historically_recognized
+    card = prediction(kind=StreamKind.CARD_PAYMENT)
+    (excluded,) = resolve((card,), (confirmed,), (link(),), date(2026, 3, 10))
+    assert not excluded.included and not excluded.historically_recognized
+
+
+@pytest.mark.parametrize(
+    "reason_code",
+    (
+        "disputed_evidence",
+        "possible_duplicate",
+        "ambiguous_merchant",
+        "concurrent_phases",
+        "concurrent_amounts",
+        "ambiguous_card_change",
+        "identity_conflict",
+        "manual_exclusion",
+        "uncertain_currency",
+    ),
+)
+def test_unresolved_conflict_cannot_be_confirmed_into_money(reason_code):
+    conflicted = replace(prediction(), reasons=(Reason(reason_code),))
+    confirmed = DecisionSettings("stable", 1, date(2026, 3, 10), confirmed=True)
+    (resolved,) = resolve((conflicted,), (confirmed,), (link(),), date(2026, 3, 10))
+    assert not resolved.included and not resolved.historically_recognized
+    assert resolved.next_date is None
+
+
+def test_duplicate_predictions_are_withheld_from_projection():
+    duplicate = replace(prediction(), duplicate_keys=("other-plan",))
+    (resolved,) = resolve((duplicate,), (), (link(),), date(2026, 3, 10))
+    assert not resolved.included and resolved.next_date is None
+
+
+def test_zero_expected_amount_cannot_enter_forward_or_historical_money():
+    invalid = replace(prediction(), expected=Money("USD", 0))
+    (resolved,) = resolve((invalid,), (), (link(),), date(2026, 3, 10))
+    assert not resolved.included and not resolved.historically_recognized
+    assert resolved.next_date is None
+
+
+def test_cancellation_preserves_qualifying_history_and_future_choice_is_ignored():
+    canceled = DecisionSettings(
+        "stable", 2, date(2026, 3, 10), confirmed=True, canceled_on=date(2026, 3, 10)
+    )
+    future = DecisionSettings("stable", 3, date(2026, 4, 1), dismissed=True)
+    (resolved,) = resolve(
+        (prediction(),), (canceled, future), (link(),), date(2026, 3, 10)
+    )
+    assert resolved.lifecycle is Lifecycle.CANCELED
+    assert resolved.historically_recognized
+    assert not resolved.included and resolved.next_date is None
+    assert resolved.decision is canceled
+
+
+def test_dismiss_and_merge_exclude_history_and_future():
+    dismissed = DecisionSettings("stable", 1, date(2026, 3, 10), dismissed=True)
+    (gone,) = resolve((prediction(),), (dismissed,), (link(),), date(2026, 3, 10))
+    (merged,) = resolve(
+        (prediction(),),
+        (),
+        (replace(link(), survivor_id="survivor"),),
+        date(2026, 3, 10),
+    )
+    assert gone.lifecycle is Lifecycle.DISMISSED
+    assert merged.lifecycle is Lifecycle.MERGED
+    assert not gone.historically_recognized and not merged.historically_recognized
+    assert not gone.included and not merged.included
+
+
+def test_one_prediction_cannot_fund_two_active_streams():
+    with pytest.raises(ValueError, match="prediction assigned to multiple streams"):
+        resolve(
+            (prediction(),),
+            (),
+            (link(), replace(link(), stream_id="other")),
+            date(2026, 3, 10),
+        )
+    with pytest.raises(ValueError, match="duplicate stream link"):
+        resolve((prediction(),), (), (link(), link()), date(2026, 3, 10))
+
+
+def test_output_order_and_latest_effective_choice_are_stable():
+    left = prediction(key="left")
+    right = prediction(key="right")
+    links = (
+        replace(link(key="right"), stream_id="z"),
+        replace(link(key="left"), stream_id="a"),
+    )
+    older = DecisionSettings("a", 1, date(2026, 3, 1), name="Older")
+    newer = DecisionSettings("a", 3, date(2026, 3, 10), name="Current")
+    result = resolve((right, left), (newer, older), links, date(2026, 3, 10))
+    assert [item.stream_id for item in result] == ["a", "z"]
+    assert result[0].decision is newer
+
+
+def test_manual_frequency_override_uses_original_anchor_for_next_slot():
+    changed = DecisionSettings(
+        "stable",
+        1,
+        date(2026, 3, 10),
+        frequency=Frequency.SEMIANNUAL,
+        expected=Money("USD", 1800),
+        confirmed=True,
+    )
+    (resolved,) = resolve((prediction(),), (changed,), (link(),), date(2026, 3, 10))
+    assert resolved.included
+    assert resolved.next_date == date(2026, 7, 5)
+    assert resolved.expected == Money("USD", 1800)
