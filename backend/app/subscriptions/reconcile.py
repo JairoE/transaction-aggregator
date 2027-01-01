@@ -1,17 +1,20 @@
-"""Pure owner choices and forecast eligibility over detected streams.
-
-The database-backed reconciliation and command writer are added in later
-SI-03B changes. This module does not read mutable state or the clock.
-"""
+"""Pure owner choices and owner-scoped projection over versioned evidence."""
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date
 from typing import Sequence
+from zoneinfo import ZoneInfo
+
+from sqlalchemy import select, update
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.models import BankConnection, new_id
 
 from app.reporting.domain import (
     Confidence,
+    Evidence,
     Frequency,
     Lifecycle,
     Money,
@@ -19,10 +22,77 @@ from app.reporting.domain import (
     StreamKind,
 )
 
-from .cadence import slot_at
+from .cadence import best_fit, slot_at
+from .confidence import assess
 from .decisions import DecisionSettings
-from .detection import Prediction
+from .detection import ALGORITHM_VERSION, Prediction
+from .grouping import Candidate
 from .lifecycle import LifecycleEvidence, lifecycle
+from .lineage import MerchantKey, Prior, match_streams
+from .merchant import identify
+from .models import Assignment, Decision, Membership, State, Stream
+from .store import EvidenceRow, load_evidence
+
+
+_REASON_FACTS = {
+    "observations": {"count"},
+    "matched_slots": {"count"},
+    "insufficient_history": {"count"},
+    "total_drift_days": {"count"},
+    "unmatched_purchase": {"count"},
+    "missed_slots": {"count", "max_consecutive"},
+    "price_change": {"date", "delta_cents"},
+    "finite_payment_count": {"position", "total"},
+    "possible_duplicate": {"keys", "ids"},
+    "currency_conflict": {
+        "detected_currency",
+        "override_currency",
+        "confirmed_currency",
+    },
+    "currency_unverified": set(),
+    "anchor_conflict": {"confirmed_anchor", "detected_anchor"},
+}
+_REASON_CODES = frozenset(_REASON_FACTS) | frozenset(
+    {
+        "merchant_id",
+        "merchant",
+        "descriptor",
+        "transfer",
+        "card_payment",
+        "ambiguous_merchant",
+        "concurrent_phases",
+        "concurrent_amounts",
+        "legacy_unknown",
+        "unmatched_amount",
+        "unmatched_phase",
+        "possible_card_change",
+        "ambiguous_card_change",
+        "bill_category",
+        "loan_category",
+        "habitual_category",
+        "introductory_price_possible",
+        "isolated_price_step",
+        "price_step_provisional",
+        "price_step_sustained",
+        "timing_tie",
+        "anchor_tie",
+        "disputed_evidence",
+        "uncertain_currency",
+        "contradictory_purchase",
+        "contradictory_prices",
+        "identity_conflict",
+        "manual_exclusion",
+        "owner_merge",
+    }
+)
+
+
+class Conflict(ValueError):
+    """The caller must reload a newer owner or stream revision."""
+
+
+class NotFound(LookupError):
+    """An owner-scoped record does not exist."""
 
 
 _DRIFT_DAYS = {
@@ -423,3 +493,632 @@ def resolve(
             )
         )
     return tuple(results)
+
+
+def _money(cents: int | None, currency: str | None) -> Money | None:
+    return (
+        Money(currency, cents) if cents is not None and currency is not None else None
+    )
+
+
+def _evidence(row: EvidenceRow) -> Evidence:
+    return Evidence(
+        row.id,
+        row.card_id,
+        row.institution_id,
+        row.posted_date,
+        row.amount_cents,
+        row.currency,
+        row.currency_source,
+        row.merchant_id,
+        row.merchant,
+        row.descriptor,
+        row.category,
+        row.predecessor_id,
+        row.observed_at,
+    )
+
+
+def _merchant_key(rows: Sequence[EvidenceRow]) -> MerchantKey | None:
+    """Only one fully identified payee can prove a card continuation."""
+    identified = [identify(_evidence(row)) for row in rows]
+    if not identified or any(item is None for item in identified):
+        return None
+    keys = {item.key for item in identified if item is not None}
+    return next(iter(keys)) if len(keys) == 1 else None
+
+
+def _mixed_merchants(rows: Sequence[EvidenceRow]) -> bool:
+    """A corrected source may contradict its still-retained peers."""
+    return (
+        len(
+            {
+                merchant.key
+                for row in rows
+                if (merchant := identify(_evidence(row))) is not None
+            }
+        )
+        > 1
+    )
+
+
+def _settings(row: Decision | None, stream_id: str) -> DecisionSettings:
+    if row is None:
+        return DecisionSettings(stream_id)
+    # The current schema has no cadence/currency/anchor confirmation proof.
+    # A historical confirm remains recognizable, but a bare flag cannot
+    # authorize an estimate after reloading it. Part 2c persists provenance.
+    return DecisionSettings(
+        stream_id=stream_id,
+        version=row.version,
+        effective_date=row.effective_date,
+        name=row.name,
+        frequency=Frequency(row.frequency) if row.frequency else None,
+        expected=_money(row.expected_cents, row.expected_currency),
+        confirmed=row.confirmed,
+        dismissed=row.dismissed,
+        canceled_on=row.canceled_on,
+    )
+
+
+def _reason_json(reasons: Sequence[Reason]) -> list[dict]:
+    def atom(value):
+        if isinstance(value, date):
+            return value.isoformat()
+        if isinstance(value, tuple):
+            return [atom(entry) for entry in value]
+        if value is None or isinstance(value, (str, int, bool)):
+            return value
+        raise ValueError("unsupported reason fact")
+
+    result = []
+    for reason in reasons:
+        if reason.code not in _REASON_CODES:
+            raise ValueError("unrecognized reason code")
+        facts = dict(reason.facts)
+        expected = _REASON_FACTS.get(reason.code, set())
+        actual = set(facts)
+        if reason.code == "currency_conflict":
+            valid = "detected_currency" in actual and actual <= expected
+        else:
+            valid = actual == expected
+        if not valid or len(facts) != len(reason.facts):
+            raise ValueError("unexpected reason facts")
+        if reason.code == "possible_duplicate":
+            if any(
+                not isinstance(value, tuple)
+                or any(
+                    type(item) is not str or not item or len(item) > 36
+                    for item in value
+                )
+                for value in facts.values()
+            ):
+                raise ValueError("unsafe duplicate identifiers")
+        elif reason.code == "price_change":
+            if type(facts["date"]) is not date or type(facts["delta_cents"]) is not int:
+                raise ValueError("invalid price change facts")
+        elif reason.code == "currency_conflict":
+            if any(
+                value is not None
+                and (
+                    type(value) is not str
+                    or len(value) != 3
+                    or not value.isascii()
+                    or not value.isupper()
+                    or not value.isalpha()
+                )
+                for value in facts.values()
+            ):
+                raise ValueError("invalid currency facts")
+        elif reason.code == "anchor_conflict":
+            if any(
+                value is not None and type(value) is not date
+                for value in facts.values()
+            ):
+                raise ValueError("invalid anchor facts")
+        elif any(type(value) is not int for value in facts.values()):
+            raise ValueError("invalid numeric reason fact")
+        result.append(
+            {
+                "code": reason.code,
+                "facts": {key: atom(value) for key, value in facts.items()},
+            }
+        )
+    return result
+
+
+async def _latest_decisions(
+    session: AsyncSession, owner_id: str, as_of: date
+) -> dict[str, Decision]:
+    rows = (
+        await session.scalars(
+            select(Decision)
+            .where(Decision.owner_id == owner_id, Decision.effective_date <= as_of)
+            .order_by(Decision.version)
+        )
+    ).all()
+    result = {}
+    for row in rows:
+        result[row.stream_id] = row
+    return result
+
+
+async def _pins(
+    session: AsyncSession, owner_id: str
+) -> tuple[dict[str, str], set[str]]:
+    rows = (
+        await session.scalars(
+            select(Assignment)
+            .where(Assignment.owner_id == owner_id)
+            .order_by(Assignment.decision_version, Assignment.id)
+        )
+    ).all()
+    latest = {row.source_id: row for row in rows}
+    return (
+        {
+            source_id: row.stream_id
+            for source_id, row in latest.items()
+            if row.action == "pin"
+        },
+        {source_id for source_id, row in latest.items() if row.action == "exclude"},
+    )
+
+
+def _combine_owner_merges(
+    predictions: Sequence[Prediction],
+    pins: dict[str, str],
+    excluded: set[str],
+    by_source: dict,
+    as_of: date,
+) -> tuple[Prediction, ...]:
+    """Refit a manual merge from canonical purchases before identity matching."""
+    grouped: dict[str, list[Prediction]] = {}
+    standalone: list[Prediction] = []
+    for prediction in predictions:
+        targets = {pins[source] for source in prediction.evidence_ids if source in pins}
+        if len(targets) == 1:
+            grouped.setdefault(next(iter(targets)), []).append(prediction)
+        else:
+            standalone.append(prediction)
+    for parts in grouped.values():
+        if len(parts) == 1:
+            standalone.extend(parts)
+            continue
+        ids = {
+            source_id
+            for part in parts
+            for source_id in part.evidence_ids
+            if source_id not in excluded
+        }
+        rows = []
+        for source_id in ids:
+            rows.append(_evidence(by_source[source_id]))
+        rows.sort(key=lambda row: (row.posted_date, row.id))
+        if not rows:
+            continue
+        key = min(part.key for part in parts)
+        candidate = Candidate(key, tuple(rows), (Reason("owner_merge"),))
+        fit = best_fit(rows, as_of)
+        judgment = assess(candidate, fit, (), as_of)
+        standalone.append(
+            Prediction(
+                key,
+                tuple(row.id for row in rows),
+                judgment.kind,
+                fit.frequency if fit else None,
+                fit.anchor if fit else None,
+                judgment.confidence,
+                judgment.expected,
+                judgment.next_date,
+                candidate.reasons + judgment.reasons,
+                (),
+                parts[0].algorithm_version,
+                parts[0].config_version,
+            )
+        )
+    return tuple(sorted(standalone, key=lambda item: item.key))
+
+
+@dataclass(frozen=True, slots=True)
+class StreamVersion:
+    id: str
+    version: int
+    status: str
+    prediction_key: str | None
+    decision_version: int
+
+
+async def _locked_state(session: AsyncSession, owner_id: str) -> State:
+    # UPDATE, including a no-op, acquires SQLite's writer lock before any
+    # identity or decision read. The caller still owns commit or rollback.
+    identifier = await session.scalar(
+        update(State)
+        .where(State.owner_id == owner_id)
+        .values(processed_generation=State.processed_generation)
+        .returning(State.id)
+    )
+    if identifier is None:
+        raise NotFound("owner subscription state unavailable")
+    state = await session.get(State, (owner_id, identifier))
+    assert state is not None
+    return state
+
+
+def _erase_prediction(stream: Stream) -> bool:
+    """Remove source-derived projection fields after their evidence is purged."""
+    fields = (
+        "prediction_key",
+        "kind",
+        "confidence",
+        "frequency",
+        "anchor",
+        "next_date",
+        "expected_cents",
+        "expected_currency",
+        "reasons",
+        "duplicate_keys",
+    )
+    changed = any(getattr(stream, field) is not None for field in fields)
+    for field in fields:
+        setattr(stream, field, None)
+    return changed
+
+
+async def reconcile(
+    session: AsyncSession,
+    owner_id: str,
+    generation: int,
+    as_of: date,
+    predictions: Sequence[Prediction],
+) -> tuple[StreamVersion, ...]:
+    """Persist one owner-generation projection without creating decisions.
+
+    The caller supplies cutoff-limited predictions. The writer lock prevents a
+    sync or owner choice from changing inputs until this transaction commits.
+    """
+    state = await _locked_state(session, owner_id)
+    if state.generation != generation:
+        raise Conflict("evidence generation changed")
+    versions = {(p.algorithm_version, p.config_version) for p in predictions}
+    if len(versions) > 1:
+        raise ValueError("mixed prediction revisions")
+    by_key = {p.key: p for p in predictions}
+    if len(by_key) != len(predictions):
+        raise ValueError("duplicate prediction key")
+    evidence = await load_evidence(
+        session, owner_id, generation, decision_version=state.decision_version
+    )
+    by_source = {row.source_id: row for row in evidence if row.posted_date <= as_of}
+    for prediction in predictions:
+        if (
+            not prediction.evidence_ids
+            or not set(prediction.evidence_ids) <= by_source.keys()
+        ):
+            raise ValueError("prediction refers to unavailable owner evidence")
+    assigned_sources = [source for p in predictions for source in p.evidence_ids]
+    if len(set(assigned_sources)) != len(assigned_sources):
+        raise ValueError("one source belongs to multiple predictions")
+    streams = list(
+        (
+            await session.scalars(
+                select(Stream).where(Stream.owner_id == owner_id).order_by(Stream.id)
+            )
+        ).all()
+    )
+    stream_by_id = {stream.id: stream for stream in streams}
+    all_memberships = list(
+        (
+            await session.scalars(
+                select(Membership)
+                .where(Membership.owner_id == owner_id)
+                .order_by(Membership.valid_from, Membership.id)
+            )
+        ).all()
+    )
+    prior_generation = state.processed_generation
+    memberships = [row for row in all_memberships if row.valid_to is None]
+    membership_by_source = {row.source_id: row for row in memberships}
+    history_members: dict[str, set[str]] = {stream.id: set() for stream in streams}
+    for row in all_memberships:
+        history_members[row.stream_id].add(row.source_id)
+    prior_sources: dict[str, set[str]] = {stream.id: set() for stream in streams}
+    for row in all_memberships:
+        if row.valid_from <= prior_generation and (
+            row.valid_to is None or prior_generation < row.valid_to
+        ):
+            prior_sources[row.stream_id].add(row.source_id)
+    for stream in streams:
+        if prior_sources[stream.id]:
+            continue
+        old = [
+            row
+            for row in all_memberships
+            if row.stream_id == stream.id and row.valid_from <= prior_generation
+        ]
+        if old:
+            latest_start = max(row.valid_from for row in old)
+            prior_sources[stream.id] = {
+                row.source_id
+                for row in old
+                if row.valid_from == latest_start
+                and row.source_id not in membership_by_source
+            }
+    # Use the versions visible at the last completed generation. A correction
+    # in this generation must not overwrite the prior merchant/card identity.
+    # load_evidence also excludes disconnected banks but includes retired cards
+    # of active banks.
+    prior_evidence = await load_evidence(
+        session, owner_id, prior_generation, decision_version=state.decision_version
+    )
+    history_by_source = {
+        row.source_id: row for row in prior_evidence if row.posted_date <= as_of
+    }
+    priors = [
+        Prior(
+            stream.id,
+            stream.prediction_key,
+            frozenset(prior_sources[stream.id]),
+            StreamKind(stream.kind) if stream.kind else None,
+            Frequency(stream.frequency) if stream.frequency else None,
+            _money(stream.expected_cents, stream.expected_currency),
+            max(
+                (
+                    history_by_source[source].posted_date
+                    for source in prior_sources[stream.id]
+                    if source in history_by_source
+                ),
+                default=None,
+            ),
+            stream.anchor,
+            max(
+                (
+                    history_by_source[source]
+                    for source in prior_sources[stream.id]
+                    if source in history_by_source
+                ),
+                key=lambda row: (row.posted_date, row.source_id),
+                default=None,
+            ).card_id
+            if any(source in history_by_source for source in prior_sources[stream.id])
+            else None,
+            _merchant_key(
+                [
+                    history_by_source[source]
+                    for source in prior_sources[stream.id]
+                    if source in history_by_source
+                ]
+            ),
+        )
+        for stream in streams
+        if stream.status != "merged"
+    ]
+    pins, excluded = await _pins(session, owner_id)
+    effective_predictions = _combine_owner_merges(
+        tuple(
+            prediction
+            for prediction in predictions
+            if not set(prediction.evidence_ids) <= excluded
+        ),
+        pins,
+        excluded,
+        by_source,
+        as_of,
+    )
+    effective_by_key = {
+        prediction.key: prediction for prediction in effective_predictions
+    }
+    merchant_keys = {
+        prediction.key: key
+        for prediction in effective_predictions
+        if (
+            key := _merchant_key(
+                [by_source[source] for source in prediction.evidence_ids]
+            )
+        )
+        is not None
+    }
+    mixed_merchants = {
+        prediction.key
+        for prediction in effective_predictions
+        if _mixed_merchants([by_source[source] for source in prediction.evidence_ids])
+    }
+    matches = match_streams(
+        effective_predictions,
+        priors,
+        pins=pins,
+        predecessors={
+            row.source_id: row.predecessor_id for row in evidence if row.predecessor_id
+        },
+        first_posted={
+            p.key: min(by_source[source_id].posted_date for source_id in p.evidence_ids)
+            for p in effective_predictions
+        },
+        first_card={
+            p.key: min(
+                (by_source[source_id] for source_id in p.evidence_ids),
+                key=lambda row: (row.posted_date, row.source_id),
+            ).card_id
+            for p in effective_predictions
+        },
+        merchant_keys=merchant_keys,
+    )
+    banks = {
+        row.id: row
+        for row in (
+            await session.scalars(
+                select(BankConnection).where(BankConnection.owner_id == owner_id)
+            )
+        ).all()
+    }
+    decisions = await _latest_decisions(session, owner_id, as_of)
+    desired: dict[str, str] = {}
+    affected: set[str] = set()
+    for match in matches:
+        prediction = effective_by_key[match.prediction_key]
+        stream = stream_by_id.get(match.stream_id) if match.stream_id else None
+        retained_conflict = bool(
+            stream
+            and any(
+                reason.get("code") == "identity_conflict"
+                for reason in stream.reasons or ()
+            )
+            and not all(source_id in pins for source_id in prediction.evidence_ids)
+        )
+        if (
+            match.conflicts
+            or match.prediction_key in mixed_merchants
+            or retained_conflict
+            or excluded.intersection(prediction.evidence_ids)
+        ):
+            code = (
+                "identity_conflict"
+                if match.conflicts
+                or match.prediction_key in mixed_merchants
+                or retained_conflict
+                else "manual_exclusion"
+            )
+            prediction = replace(
+                prediction,
+                confidence=Confidence.POSSIBLE,
+                expected=None,
+                next_date=None,
+                reasons=prediction.reasons + (Reason(code),),
+            )
+        if stream is None:
+            stream = Stream(owner_id=owner_id, id=new_id())
+            session.add(stream)
+            streams.append(stream)
+            stream_by_id[stream.id] = stream
+        source_rows = [by_source[source_id] for source_id in prediction.evidence_ids]
+        bank_rows = [banks.get(row.connection_id) for row in source_rows]
+        ready = all(
+            bank is not None
+            and bank.lifecycle_status == "active"
+            and not bank.last_error_code
+            for bank in bank_rows
+        )
+        coverage = [
+            bank.last_successful_sync_at.astimezone(ZoneInfo("America/New_York")).date()
+            for bank in bank_rows
+            if bank and bank.last_successful_sync_at
+        ]
+        covered_through = min(coverage) if len(coverage) == len(bank_rows) else None
+        link = Link(
+            stream.id,
+            prediction.key,
+            prediction.evidence_ids,
+            max(row.posted_date for row in source_rows),
+            covered_through,
+            ready,
+        )
+        resolved = resolve(
+            (prediction,),
+            (_settings(decisions.get(stream.id), stream.id),),
+            (link,),
+            as_of,
+        )[0]
+        status = resolved.lifecycle.value
+        if status == "dismissed":
+            status = lifecycle(
+                LifecycleEvidence(
+                    prediction.anchor,
+                    prediction.frequency,
+                    link.last_posted,
+                    link.covered_through,
+                    ready,
+                ),
+                as_of,
+            ).value
+        data = {
+            "status": status,
+            "prediction_key": prediction.key,
+            "kind": prediction.kind.value,
+            "confidence": prediction.confidence.value,
+            "frequency": prediction.frequency.value if prediction.frequency else None,
+            "anchor": prediction.anchor,
+            # A forward estimate is usable only with a non-null safe date,
+            # active status, and supported amount. Downstream readers must
+            # also fence this projection to State.processed_date/generation.
+            "next_date": resolved.next_date if resolved.included else None,
+            "expected_cents": resolved.expected.cents if resolved.expected else None,
+            "expected_currency": resolved.expected.currency
+            if resolved.expected
+            else None,
+            "reasons": _reason_json(resolved.reasons),
+            "duplicate_keys": list(prediction.duplicate_keys),
+        }
+        if any(getattr(stream, key) != value for key, value in data.items()):
+            for key, value in data.items():
+                setattr(stream, key, value)
+            stream.version = (stream.version or 0) + 1
+        affected.add(stream.id)
+        for source_id in prediction.evidence_ids:
+            if source_id in desired:
+                raise ValueError("one source belongs to multiple predictions")
+            desired[source_id] = stream.id
+    for stream in streams:
+        if stream.id in affected:
+            continue
+        has_history = any(
+            source in history_by_source for source in history_members[stream.id]
+        )
+        if stream.status == "merged":
+            if not has_history and _erase_prediction(stream):
+                stream.version += 1
+            continue
+        choice = _settings(decisions.get(stream.id), stream.id)
+        canceled = choice.canceled_on is not None and choice.canceled_on <= as_of
+        if canceled:
+            changed = stream.status != "canceled" or stream.next_date is not None
+            stream.status = "canceled"
+            stream.next_date = None
+            if not has_history and _erase_prediction(stream):
+                changed = True
+            if changed:
+                stream.version += 1
+            continue
+        changed = stream.status != "unsupported" or stream.next_date is not None
+        stream.status = "unsupported"
+        stream.next_date = None
+        if not has_history:
+            changed = _erase_prediction(stream) or changed
+        if changed:
+            stream.version += 1
+    # A manually suppressed duplicate remains linked for review and audit,
+    # while its charge cannot produce another forecast or active stream.
+    for source_id in excluded:
+        membership = membership_by_source.get(source_id)
+        if (
+            source_id in by_source
+            and membership
+            and membership.stream_id in stream_by_id
+        ):
+            desired[source_id] = membership.stream_id
+    for source_id, membership in membership_by_source.items():
+        if desired.get(source_id) != membership.stream_id:
+            if membership.valid_from >= generation:
+                raise Conflict("membership changed within one generation")
+            membership.valid_to = generation
+    await session.flush()
+    for source_id, stream_id in desired.items():
+        existing = membership_by_source.get(source_id)
+        if existing is None or existing.stream_id != stream_id:
+            session.add(
+                Membership(
+                    owner_id=owner_id,
+                    source_id=source_id,
+                    stream_id=stream_id,
+                    valid_from=generation,
+                )
+            )
+    state.processed_generation = generation
+    state.processed_date = as_of
+    state.algorithm_version = next(iter(versions))[0] if versions else ALGORITHM_VERSION
+    state.config_version = next(iter(versions))[1] if versions else state.config_version
+    await session.flush()
+    return tuple(
+        StreamVersion(
+            row.id, row.version, row.status, row.prediction_key, state.decision_version
+        )
+        for row in sorted(streams, key=lambda item: item.id)
+    )
