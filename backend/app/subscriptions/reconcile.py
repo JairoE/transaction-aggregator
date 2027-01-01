@@ -1254,6 +1254,7 @@ async def _guard_changed_split_returns(
     prior_generation: int,
     decision_version: int,
     split_ids: set[str],
+    excluded: set[str],
     memberships: Sequence[Membership],
     raw_sources: set[str],
     previous: dict[str, EvidenceRow],
@@ -1267,7 +1268,7 @@ async def _guard_changed_split_returns(
     existed without ever being processed, so they cannot establish a new
     confirmation baseline.
     """
-    returning = (raw_sources & current.keys()) - previous.keys()
+    returning = ((raw_sources & current.keys()) - previous.keys()) - excluded
     if not split_ids or not returning:
         return
     latest: dict[str, Membership] = {}
@@ -1804,6 +1805,7 @@ async def reconcile(
         prior_generation,
         state.decision_version,
         active_split_ids,
+        excluded,
         all_memberships,
         set(assigned_sources),
         history_by_source,
@@ -1819,18 +1821,19 @@ async def reconcile(
             # A prior successful automatic continuation is a local identity
             # hint, not a manual Assignment. Keep its child on a correction.
             pins[source_id] = membership.stream_id
+    historical_split_sources = {
+        row.source_id
+        for row in all_memberships
+        if row.stream_id in active_split_ids and row.valid_from <= prior_generation
+    }
     explicit_new_pins = {
         source_id
         for source_id in manually_assigned
         if source_id in pins
-        and source_id not in membership_by_source
+        and source_id not in historical_split_sources
         and pins[source_id] in active_split_ids
     }
-    split_members = {
-        source_id
-        for source_id, membership in membership_by_source.items()
-        if membership.stream_id in active_split_ids
-    }
+    split_members = historical_split_sources
     excluded_prior_targets = {
         source_id: membership.stream_id
         for source_id, membership in membership_by_source.items()

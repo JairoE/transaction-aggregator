@@ -1433,8 +1433,30 @@ async def apply_split_source_resolution(
     prior_family_sources = {
         row.source_id for row in memberships if row.stream_id in family
     }
+    last_selected_membership = await session.scalar(
+        select(Membership)
+        .where(
+            Membership.owner_id == owner_id,
+            Membership.source_id == selected.source_id,
+            Membership.valid_from <= state.processed_generation,
+        )
+        .order_by(Membership.valid_from.desc())
+        .limit(1)
+        .execution_options(populate_existing=True)
+    )
+    returning_family_source = (
+        last_selected_membership is not None
+        and last_selected_membership.stream_id in family
+        and last_selected_membership.valid_to is not None
+        and last_selected_membership.valid_to <= state.processed_generation
+    )
+    if (
+        last_selected_membership is not None
+        and last_selected_membership.stream_id not in family
+    ):
+        raise Conflict("source is outside the current split family")
     if len(candidate) != 1 or not (
-        set(candidate[0].evidence_ids) & prior_family_sources
+        set(candidate[0].evidence_ids) & prior_family_sources or returning_family_source
     ):
         raise Conflict("source is outside the current split candidate")
     previous = latest.get(selected.source_id)
