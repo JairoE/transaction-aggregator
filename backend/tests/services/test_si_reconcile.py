@@ -13,9 +13,15 @@ from app.reporting.domain import (
     Reason,
     StreamKind,
 )
-from app.subscriptions.decisions import DecisionSettings
-from app.subscriptions.detection import Prediction
+from app.subscriptions.decisions import (
+    DecisionCommand,
+    DecisionSettings,
+    next_settings,
+)
+from app.subscriptions.detection import DetectionConfig, Prediction, detect
+from app.subscriptions.grouping import group
 from app.subscriptions.reconcile import Link, resolve
+from tests.services.test_si_cadence import posting
 
 
 def prediction(
@@ -248,3 +254,96 @@ def test_manual_frequency_override_uses_original_anchor_for_next_slot():
     assert resolved.included
     assert resolved.next_date == date(2026, 7, 5)
     assert resolved.expected == Money("USD", 1800)
+
+
+@pytest.mark.parametrize(
+    ("as_of", "expected_status", "included", "next_date"),
+    (
+        (date(2026, 4, 10), Lifecycle.ACTIVE, True, date(2026, 7, 5)),
+        (date(2026, 7, 10), Lifecycle.LATE, False, None),
+        (date(2027, 1, 10), Lifecycle.POSSIBLY_CANCELED, False, None),
+    ),
+)
+def test_confirmed_cadence_override_uses_chosen_deadlines(
+    as_of, expected_status, included, next_date
+):
+    changed = DecisionSettings(
+        "stable",
+        1,
+        date(2026, 3, 10),
+        frequency=Frequency.SEMIANNUAL,
+        expected=Money("USD", 1800),
+        confirmed=True,
+    )
+    (resolved,) = resolve(
+        (prediction(),), (changed,), (link(covered_through=as_of),), as_of
+    )
+    assert resolved.lifecycle is expected_status
+    assert resolved.included is included
+    assert resolved.next_date == next_date
+    assert resolved.historically_recognized
+
+
+def test_unconfirmed_cadence_edit_does_not_project_conflicting_weekly_slots():
+    as_of = date(2026, 3, 25)
+    rows = tuple(
+        posting(month, date(2026, number, 5))
+        for number, month in enumerate(("jan", "feb", "mar"), start=1)
+    )
+    (detected,) = detect(group(rows, as_of), as_of, DetectionConfig())
+    assert detected.confidence is Confidence.HIGH
+    assert detected.frequency is Frequency.MONTHLY
+
+    command = DecisionCommand(
+        "stable", 0, 0, 1, "edit", date(2026, 3, 10), frequency=Frequency.WEEKLY
+    )
+    choice = next_settings(DecisionSettings("stable"), command, detected)
+    assert not choice.confirmed
+    (resolved,) = resolve(
+        (detected,),
+        (choice,),
+        (
+            Link(
+                "stable",
+                detected.key,
+                detected.evidence_ids,
+                date(2026, 3, 5),
+                as_of,
+            ),
+        ),
+        as_of,
+    )
+    assert resolved.frequency is Frequency.WEEKLY
+    assert resolved.lifecycle is Lifecycle.UNSUPPORTED
+    assert resolved.historically_recognized
+    assert not resolved.included
+    assert resolved.next_date is None
+
+
+def test_unconfirmed_cadence_edit_counts_covered_slots_on_chosen_frequency():
+    as_of = date(2026, 3, 20)
+    rows = (
+        posting("jan", date(2026, 1, 5)),
+        posting("feb", date(2026, 2, 5)),
+        posting("mar", date(2026, 3, 2)),
+    )
+    (detected,) = detect(group(rows, as_of), as_of, DetectionConfig())
+    assert detected.confidence is Confidence.HIGH
+    assert detected.frequency is Frequency.MONTHLY
+    choice = next_settings(
+        DecisionSettings("stable"),
+        DecisionCommand(
+            "stable", 0, 0, 1, "edit", date(2026, 3, 3), frequency=Frequency.WEEKLY
+        ),
+        detected,
+    )
+    (resolved,) = resolve(
+        (detected,),
+        (choice,),
+        (Link("stable", detected.key, detected.evidence_ids, date(2026, 3, 2), as_of),),
+        as_of,
+    )
+    assert resolved.lifecycle is Lifecycle.POSSIBLY_CANCELED
+    assert resolved.historically_recognized
+    assert not resolved.included
+    assert resolved.next_date is None

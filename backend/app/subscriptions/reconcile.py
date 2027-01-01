@@ -104,6 +104,21 @@ def _next_future_slot(anchor: date, frequency: Frequency, as_of: date) -> date |
     return None
 
 
+def _latest_slot_on_or_before(
+    anchor: date, frequency: Frequency, day: date
+) -> date | None:
+    latest = None
+    for index in range(10_000):
+        try:
+            slot = slot_at(anchor, frequency, index)
+        except (OverflowError, ValueError):
+            break
+        if slot > day:
+            break
+        latest = slot
+    return latest
+
+
 def resolve(
     predictions: Sequence[Prediction],
     decisions: Sequence[DecisionSettings],
@@ -133,12 +148,37 @@ def resolve(
     for link in sorted(links, key=lambda item: item.stream_id):
         prediction = by_key.get(link.prediction_key)
         choice = latest.get(link.stream_id)
+        frequency = (
+            choice.frequency
+            if choice and choice.frequency
+            else prediction.frequency
+            if prediction
+            else None
+        )
+        # An edit does not confirm a conflicting cadence. Evaluate the chosen
+        # slots before using that cadence for money or a forward date.
         aligned = bool(
             prediction
-            and _aligned_last_posting(
-                prediction.anchor, prediction.frequency, link.last_posted
-            )
+            and _aligned_last_posting(prediction.anchor, frequency, link.last_posted)
         )
+        lifecycle_last_posted = link.last_posted
+        if (
+            prediction
+            and choice
+            and choice.confirmed
+            and choice.frequency
+            and choice.frequency != prediction.frequency
+            and not aligned
+            and prediction.anchor
+            and link.last_posted
+        ):
+            # Explicit confirmation adopts the owner's cadence even when old
+            # purchases were off its slots. Misses still advance from the last
+            # chosen slot at or before the final observed charge.
+            lifecycle_last_posted = _latest_slot_on_or_before(
+                prediction.anchor, frequency, link.last_posted
+            )
+            aligned = lifecycle_last_posted is not None
         if link.survivor_id:
             status = Lifecycle.MERGED
         elif choice and choice.dismissed:
@@ -151,8 +191,8 @@ def resolve(
             status = lifecycle(
                 LifecycleEvidence(
                     prediction.anchor,
-                    prediction.frequency,
-                    link.last_posted,
+                    frequency,
+                    lifecycle_last_posted,
                     link.covered_through,
                     link.source_ready,
                 ),
@@ -165,13 +205,6 @@ def resolve(
             choice.expected
             if choice and choice.expected
             else prediction.expected
-            if prediction
-            else None
-        )
-        frequency = (
-            choice.frequency
-            if choice and choice.frequency
-            else prediction.frequency
             if prediction
             else None
         )
