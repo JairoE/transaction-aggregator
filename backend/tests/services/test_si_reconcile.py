@@ -74,6 +74,41 @@ def test_active_high_stream_has_distinct_history_and_future_projection():
     assert resolved.next_date == date(2026, 4, 5)
 
 
+def test_annual_group_detection_near_date_max_resolves_future_slot():
+    as_of = date(9999, 12, 20)
+    rows = tuple(posting(str(year), date(year, 12, 31)) for year in (9996, 9997, 9998))
+    (detected,) = detect(group(rows, as_of), as_of, DetectionConfig())
+    assert detected.confidence is Confidence.HIGH
+    assert detected.frequency is Frequency.ANNUAL
+    assert detected.expected == Money("USD", 1200)
+    assert detected.next_date == date(9999, 12, 31)
+    stream = Link(
+        "stable", detected.key, detected.evidence_ids, date(9998, 12, 31), as_of
+    )
+    (resolved,) = resolve((detected,), (), (stream,), as_of)
+    assert resolved.lifecycle is Lifecycle.ACTIVE
+    assert resolved.historically_recognized
+    assert resolved.included
+    assert resolved.expected == Money("USD", 1200)
+    assert resolved.next_date == date(9999, 12, 31)
+
+
+def test_last_posting_near_date_max_does_not_overflow_alignment():
+    annual = replace(
+        prediction(),
+        frequency=Frequency.ANNUAL,
+        anchor=date(9997, 12, 30),
+        next_date=None,
+    )
+    stream = Link(
+        "stable", annual.key, annual.evidence_ids, date(9999, 12, 30), date.max
+    )
+    (resolved,) = resolve((annual,), (), (stream,), date.max)
+    assert resolved.lifecycle is Lifecycle.ACTIVE
+    assert resolved.historically_recognized
+    assert not resolved.included and resolved.next_date is None
+
+
 def test_foreign_currency_override_saved_before_evidence_cannot_project():
     as_of = date(2026, 3, 10)
     rows = tuple(

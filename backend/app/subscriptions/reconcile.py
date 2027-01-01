@@ -7,7 +7,7 @@ SI-03B changes. This module does not read mutable state or the clock.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import date, timedelta
+from datetime import date
 from typing import Sequence
 
 from app.reporting.domain import (
@@ -88,7 +88,7 @@ def _aligned_last_posting(
             break
         if abs((slot - last_posted).days) <= drift:
             return True
-        if slot > last_posted + timedelta(days=drift):
+        if (slot - last_posted).days > drift:
             break
     return False
 

@@ -47,3 +47,29 @@ def test_weekly_deadline_counts_after_jitter_without_false_miss():
         date(2026, 1, 1), Frequency.WEEKLY, date(2026, 1, 16), date(2026, 1, 24)
     )
     assert missing_slots(evidence, date(2026, 1, 24)) == 1
+
+
+def test_last_posted_near_date_max_does_not_overflow_alignment_search():
+    evidence = LifecycleEvidence(
+        date(9997, 12, 30), Frequency.ANNUAL, date(9999, 12, 30), date.max
+    )
+    assert missing_slots(evidence, date.max) == 0
+    assert lifecycle(evidence, date.max) is Lifecycle.ACTIVE
+
+
+def test_future_slot_at_date_max_has_no_completed_deadline():
+    evidence = LifecycleEvidence(
+        date(9996, 12, 31), Frequency.ANNUAL, date(9998, 12, 31), date.max
+    )
+    assert missing_slots(evidence, date(9999, 12, 20)) == 0
+    assert lifecycle(evidence, date(9999, 12, 20)) is Lifecycle.ACTIVE
+    assert missing_slots(evidence, date.max) == 0
+
+
+def test_annual_miss_counts_on_seventh_day_after_slot():
+    anchor = date(2023, 12, 31)
+    last = date(2024, 12, 31)
+    before = LifecycleEvidence(anchor, Frequency.ANNUAL, last, date(2026, 1, 6))
+    on_deadline = LifecycleEvidence(anchor, Frequency.ANNUAL, last, date(2026, 1, 7))
+    assert missing_slots(before, before.covered_through) == 0
+    assert missing_slots(on_deadline, on_deadline.covered_through) == 1

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import date, timedelta
+from datetime import date
 
 from app.reporting.domain import Frequency, Lifecycle
 
@@ -52,7 +52,7 @@ def missing_slots(evidence: LifecycleEvidence, as_of: date) -> int:
             slot = slot_at(evidence.anchor, frequency, index)
         except (OverflowError, ValueError):
             break
-        if slot > evidence.last_posted + timedelta(days=drift):
+        if (slot - evidence.last_posted).days > drift:
             break
         if abs((slot - evidence.last_posted).days) <= drift:
             candidate = (abs((slot - evidence.last_posted).days), index)
@@ -66,7 +66,7 @@ def missing_slots(evidence: LifecycleEvidence, as_of: date) -> int:
             slot = slot_at(evidence.anchor, frequency, index)
         except (OverflowError, ValueError):
             break
-        if slot + timedelta(days=drift) > through:
+        if (through - slot).days < drift:
             break
         misses += 1
     return misses
