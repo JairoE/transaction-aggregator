@@ -151,6 +151,10 @@ _RESTORED_FACTS = (
     "category",
     "predecessor_id",
 )
+# The accepted predecessor to detector v3 reviewed only legacy fallback USD.
+# V3 adds stored-null legacy evidence to that bucket; it does not change how
+# existing fallback-USD facts group or fit.
+_FALLBACK_USD_REVIEW_VERSION = "2"
 
 
 @dataclass(frozen=True, slots=True)
@@ -793,8 +797,9 @@ async def _one_currency_review_pins(
     review stream only after the selected version, source set, bank facts and
     competing owner choices have been proved against the preapproval view.
     """
+    older_fallback_review = state.algorithm_version == _FALLBACK_USD_REVIEW_VERSION
     if (
-        state.algorithm_version != ALGORITHM_VERSION
+        state.algorithm_version not in {ALGORITHM_VERSION, _FALLBACK_USD_REVIEW_VERSION}
         or type(state.config_version) is not str
         or not state.config_version
     ):
@@ -934,6 +939,25 @@ async def _one_currency_review_pins(
             or claimed[0].expected is not None
             or claimed[0].duplicate_keys
         ):
+            continue
+        if older_fallback_review and (
+            any(
+                baseline[source].currency_source != "legacy_unknown"
+                or baseline[source].currency != "USD"
+                for source in members
+            )
+            or stream.prediction_key != claimed[0].key
+            or stream.kind != claimed[0].kind.value
+            or stream.confidence != claimed[0].confidence.value
+            or stream.frequency
+            != (claimed[0].frequency.value if claimed[0].frequency else None)
+            or stream.anchor != claimed[0].anchor
+            or _prior_identity_conflict(stream.reasons)[0]
+        ):
+            # A persisted v2 review is compatible with this v3 identity only
+            # when every member was reviewable by v2 and its saved detector
+            # projection agrees with the current preapproval bank facts.
+            # An old null-only or already-conflicted stream has no such proof.
             continue
         # When one candidate already owns exactly this current stream, normal
         # lineage matching needs no hint. A restored version may instead be

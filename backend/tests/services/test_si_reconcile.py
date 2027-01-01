@@ -1668,6 +1668,140 @@ async def test_partial_legacy_approval_keeps_exact_review_membership(
         assert await session.scalar(select(func.count()).select_from(Decision)) == 2
 
 
+async def test_accepted_v2_fallback_review_survives_partial_upgrade(sample, database):
+    for month in (1, 2, 3):
+        await add_charge(
+            sample,
+            f"upgrade-{month}",
+            date(2026, month, 5),
+            currency="USD",
+            currency_source="legacy_unknown",
+        )
+    (old_prediction,) = await detected(sample, 1)
+    assert old_prediction.expected is None
+    (original,) = await reconcile(
+        sample, "a", 1, DAY, (replace(old_prediction, algorithm_version="2"),)
+    )
+    await sample.commit()
+
+    async with database.session() as session:
+        await apply_decision(
+            session,
+            "a",
+            DecisionCommand(
+                original.id,
+                original.version,
+                0,
+                1,
+                "confirm_currency",
+                DAY,
+                evidence_version_ids=("version-upgrade-1",),
+                currency="USD",
+            ),
+        )
+        await session.commit()
+
+    async with database.session() as session:
+        parts = await detected(session, 1)
+        assert len(parts) == 2 and all(part.expected is None for part in parts)
+        (reviewed,) = await reconcile(session, "a", 1, DAY, parts)
+        assert reviewed.id == original.id
+        assert await reconcile(session, "a", 1, DAY, parts) == (reviewed,)
+        memberships = (
+            await session.scalars(
+                select(Membership).where(
+                    Membership.owner_id == "a", Membership.valid_to.is_(None)
+                )
+            )
+        ).all()
+        assert len(memberships) == 3
+        assert {member.stream_id for member in memberships} == {original.id}
+        stream = await session.get(Stream, ("a", original.id))
+        assert stream is not None and stream.expected_cents is None
+        state = await session.scalar(select(State).where(State.owner_id == "a"))
+        assert state is not None and state.algorithm_version == "3"
+        await session.commit()
+
+    async with database.session() as session:
+        await apply_decision(
+            session,
+            "a",
+            DecisionCommand(
+                original.id,
+                reviewed.version,
+                1,
+                1,
+                "confirm_currency",
+                DAY,
+                evidence_version_ids=("version-upgrade-2", "version-upgrade-3"),
+                currency="USD",
+            ),
+        )
+        await session.commit()
+
+    async with database.session() as session:
+        (supported,) = await detected(session, 1)
+        assert supported.expected == Money("USD", 1200)
+        (projected,) = await reconcile(session, "a", 1, DAY, (supported,))
+        assert projected.id == original.id
+        stream = await session.get(Stream, ("a", original.id))
+        assert stream is not None and stream.expected_cents == 1200
+        assert stream.next_date == date(2026, 4, 5)
+        assert await session.scalar(select(func.count()).select_from(Membership)) == 3
+
+
+@pytest.mark.parametrize(
+    ("persisted_version", "legacy_currency"),
+    [("2", None), ("unrecognized", "USD")],
+)
+async def test_unproven_legacy_algorithm_cannot_recover_review_identity(
+    sample, database, persisted_version, legacy_currency
+):
+    for month in (1, 2, 3):
+        await add_charge(
+            sample,
+            f"unproven-{month}",
+            date(2026, month, 5),
+            currency=legacy_currency,
+            currency_source="legacy_unknown",
+        )
+    (prediction,) = await detected(sample, 1)
+    (original,) = await reconcile(
+        sample, "a", 1, DAY, (replace(prediction, algorithm_version=persisted_version),)
+    )
+    await sample.commit()
+
+    async with database.session() as session:
+        await apply_decision(
+            session,
+            "a",
+            DecisionCommand(
+                original.id,
+                original.version,
+                0,
+                1,
+                "confirm_currency",
+                DAY,
+                evidence_version_ids=("version-unproven-1",),
+                currency="USD",
+            ),
+        )
+        await session.commit()
+
+    async with database.session() as session:
+        parts = await detected(session, 1)
+        with pytest.raises(Conflict, match="membership changed within one generation"):
+            await reconcile(session, "a", 1, DAY, parts)
+        await session.rollback()
+    async with database.session() as session:
+        stream = await session.get(Stream, ("a", original.id))
+        assert stream is not None and stream.expected_cents is None
+        state = await session.scalar(select(State).where(State.owner_id == "a"))
+        assert state is not None and state.algorithm_version == persisted_version
+        assert state.decision_version == 1
+        assert await session.scalar(select(func.count()).select_from(Membership)) == 3
+
+
 async def test_partial_review_preserves_a_preexisting_manual_pin(sample, database):
     for month in (1, 2, 3):
         await add_charge(
