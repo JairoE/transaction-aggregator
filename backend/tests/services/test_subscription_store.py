@@ -517,6 +517,38 @@ async def test_closed_versions_keep_membership_and_review_after_replacement_atte
     assert not (await cache.execute(text("PRAGMA foreign_key_check"))).all()
 
 
+async def test_null_legacy_currency_overlay_is_exact_version_and_decision_fenced(
+    cache,
+) -> None:
+    source_id = await source_id_for_transaction(cache, "a", "bank-a", "tx")
+    await save(cache, Stream(owner_id="a", id="legacy-stream"))
+    version = evidence(source_id, id="null-legacy", currency=None)
+    await save(
+        cache,
+        version,
+        Membership(
+            owner_id="a", stream_id="legacy-stream", source_id=source_id, valid_from=1
+        ),
+    )
+    await save(cache, decision(1, "confirm_currency", stream="legacy-stream"))
+    await save(
+        cache,
+        CurrencyApproval(
+            owner_id="a", evidence_id="null-legacy", decision_version=1, currency="USD"
+        ),
+    )
+    [before] = await load_evidence(cache, "a", 1, decision_version=0)
+    [reviewed] = await load_evidence(cache, "a", 1, decision_version=1)
+    assert before.currency is None and before.currency_source == "legacy_unknown"
+    assert reviewed.currency == "USD" and reviewed.currency_source == "owner_confirmed"
+    version.valid_to = 2
+    await cache.flush()
+    await save(cache, evidence(source_id, 2, id="corrected-null", currency=None))
+    [corrected] = await load_evidence(cache, "a", 2, decision_version=1)
+    assert corrected.version_id == "corrected-null"
+    assert corrected.currency is None and corrected.currency_source == "legacy_unknown"
+
+
 @pytest.mark.parametrize(
     ("model", "target", "other"),
     [

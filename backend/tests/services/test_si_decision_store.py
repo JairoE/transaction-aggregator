@@ -3,7 +3,8 @@
 from datetime import UTC, date, datetime
 
 import pytest
-from sqlalchemy import func, select
+from sqlalchemy import func, select, text, update
+from sqlalchemy.exc import IntegrityError
 
 from app.models import BankConnection, CardAccount, Owner, Transaction
 from app.reporting.domain import Evidence, Frequency, Money
@@ -11,6 +12,7 @@ from app.subscriptions.decisions import DecisionCommand, UNSET
 from app.subscriptions.detection import DetectionConfig, detect
 from app.subscriptions.grouping import group
 from app.subscriptions.models import (
+    CurrencyApproval,
     Decision,
     EvidenceVersion,
     Membership,
@@ -18,6 +20,7 @@ from app.subscriptions.models import (
     State,
     Stream,
 )
+from app.subscriptions.store import load_evidence
 
 DAY = date(2026, 3, 20)
 OBSERVED = datetime(2026, 3, 20, 12, tzinfo=UTC)
@@ -167,6 +170,91 @@ async def _seed(database, *, evidence: bool = True) -> str | None:
     return prediction.key if evidence else None
 
 
+async def _seed_legacy(database) -> tuple[str, ...]:
+    """An active bank's retired card with unknown current USD provenance."""
+    await _seed(database, evidence=False)
+    dates = (date(2026, 1, 5), date(2026, 2, 5), date(2026, 3, 5))
+    async with database.session() as session:
+        session.add(
+            BankConnection(
+                id="bank-a",
+                owner_id="a",
+                bank_slug="example",
+                institution_id="institution",
+                institution_name="Example",
+                plaid_environment="sandbox",
+            )
+        )
+        session.add(
+            CardAccount(
+                id="card-a",
+                connection_id="bank-a",
+                plaid_account_id="account-a",
+                name="Retired card",
+                is_active=False,
+            )
+        )
+        await session.flush()
+        for i, day in enumerate(dates):
+            session.add(
+                Transaction(
+                    id=f"tx-legacy-{i}",
+                    plaid_transaction_id=f"legacy-{i}",
+                    card_account_id="card-a",
+                    name="Water Utility",
+                    amount_cents=1200,
+                    currency_code="USD",
+                    posted_date=day,
+                    pending=False,
+                )
+            )
+        await session.flush()
+        for i in range(3):
+            session.add(
+                Source(
+                    id=f"legacy-{i}",
+                    owner_id="a",
+                    connection_id="bank-a",
+                    card_id="card-a",
+                    provider_id=f"legacy-{i}",
+                )
+            )
+        await session.flush()
+        for i, day in enumerate(dates):
+            session.add(
+                EvidenceVersion(
+                    id=f"version-legacy-{i}",
+                    owner_id="a",
+                    source_id=f"legacy-{i}",
+                    valid_from=1,
+                    connection_id="bank-a",
+                    card_id="card-a",
+                    institution_id="institution",
+                    posted_date=day,
+                    amount_cents=1200,
+                    currency=None if i == 0 else "USD",
+                    currency_source="legacy_unknown",
+                    merchant="Water Utility",
+                    descriptor="WATER UTILITY",
+                    category="utilities",
+                    observed_at=OBSERVED,
+                )
+            )
+            session.add(
+                Membership(
+                    id=f"membership-legacy-{i}",
+                    owner_id="a",
+                    stream_id="stream",
+                    source_id=f"legacy-{i}",
+                    valid_from=1,
+                )
+            )
+        stream = await session.get(Stream, ("a", "stream"))
+        stream.status = "unsupported"
+        await session.commit()
+    return tuple(f"version-legacy-{i}" for i in range(3))
+
+
 def _command(
     action: str,
     *,
@@ -221,6 +309,395 @@ async def test_confirm_round_trip_and_stale_owner_stream_fences(database) -> Non
         other = await session.get(Stream, ("b", "stream"))
         assert other.version == 0 and other.expected_cents == 1200
         assert (await session.get(State, ("b", "state"))).decision_version == 0
+
+
+async def test_legacy_currency_review_binds_exact_versions_and_rebuilds_after_reload(
+    database,
+) -> None:
+    from app.subscriptions.reconcile import apply_decision
+
+    versions = await _seed_legacy(database)
+    async with database.session() as session:
+        before = await load_evidence(session, "a", 1, decision_version=0)
+        assert [row.currency for row in before] == [None, "USD", "USD"]
+        assert {row.currency_source for row in before} == {"legacy_unknown"}
+        (result,) = await apply_decision(
+            session,
+            "a",
+            _command("confirm_currency", evidence_version_ids=versions, currency="USD"),
+        )
+        assert (result.version, result.decision_version) == (1, 1)
+        stream = await session.get(Stream, ("a", "stream"))
+        assert stream.next_date is None and stream.expected_cents is None
+        await session.commit()
+    async with database.session() as session:
+        historic = await load_evidence(session, "a", 1, decision_version=0)
+        current = await load_evidence(session, "a", 1, decision_version=1)
+        assert [row.currency for row in historic] == [None, "USD", "USD"]
+        assert {row.currency_source for row in historic} == {"legacy_unknown"}
+        assert [row.currency for row in current] == ["USD", "USD", "USD"]
+        assert {row.currency_source for row in current} == {"owner_confirmed"}
+        assert (
+            await session.scalar(select(func.count()).select_from(CurrencyApproval))
+            == 3
+        )
+        assert (await session.get(State, ("a", "state"))).decision_version == 1
+        assert (await session.get(State, ("b", "state"))).decision_version == 0
+        decision = await session.scalar(
+            select(Decision).where(Decision.owner_id == "a")
+        )
+        assert decision.action == "confirm_currency" and decision.version == 1
+        assert decision.confirmed_frequency is None
+        from app.subscriptions.eligibility import to_evidence
+        from app.subscriptions.reconcile import reconcile
+
+        predictions = detect(
+            group(tuple(to_evidence(row) for row in current), DAY),
+            DAY,
+            DetectionConfig(),
+        )
+        assert len(predictions) == 1
+        assert predictions[0].expected == Money("USD", 1200)
+        await reconcile(session, "a", 1, DAY, predictions)
+        await session.commit()
+    async with database.session() as session:
+        streams = (
+            await session.scalars(select(Stream).where(Stream.owner_id == "a"))
+        ).all()
+        assert len(streams) == 1
+        assert streams[0].expected_currency == "USD"
+
+
+async def test_legacy_currency_review_rejects_invalid_batch_even_if_caller_commits(
+    database,
+) -> None:
+    from app.subscriptions.reconcile import apply_decision
+
+    versions = await _seed_legacy(database)
+    attempts = (
+        ("a", (*versions, "missing-version")),
+        ("a", (versions[0], versions[0])),
+        ("b", versions),
+    )
+    for owner, identifiers in attempts:
+        async with database.session() as session:
+            with pytest.raises(ValueError):
+                await apply_decision(
+                    session,
+                    owner,
+                    _command(
+                        "confirm_currency",
+                        evidence_version_ids=identifiers,
+                        currency="USD",
+                    ),
+                )
+            await session.commit()
+    async with database.session() as session:
+        assert await _count(session, "a") == 0
+        assert await _count(session, "b") == 0
+        assert (
+            await session.scalar(select(func.count()).select_from(CurrencyApproval))
+            == 0
+        )
+        assert (await session.get(State, ("a", "state"))).decision_version == 0
+        assert (await session.get(Stream, ("a", "stream"))).version == 0
+
+
+async def test_legacy_currency_review_requires_current_owner_and_stream_fences(
+    database,
+) -> None:
+    from app.subscriptions.reconcile import Conflict, apply_decision
+
+    versions = await _seed_legacy(database)
+    for command in (
+        _command(
+            "confirm_currency",
+            version=1,
+            evidence_version_ids=versions,
+            currency="USD",
+        ),
+        _command(
+            "confirm_currency",
+            decision_version=1,
+            evidence_version_ids=versions,
+            currency="USD",
+        ),
+        _command(
+            "confirm_currency",
+            generation=2,
+            evidence_version_ids=versions,
+            currency="USD",
+        ),
+    ):
+        async with database.session() as session:
+            with pytest.raises(Conflict):
+                await apply_decision(session, "a", command)
+            await session.commit()
+    async with database.session() as session:
+        assert await _count(session, "a") == 0
+        assert (
+            await session.scalar(select(func.count()).select_from(CurrencyApproval))
+            == 0
+        )
+        assert (await session.get(State, ("a", "state"))).decision_version == 0
+        assert (await session.get(Stream, ("a", "stream"))).version == 0
+
+
+async def test_legacy_review_corrected_version_loses_old_approval(database) -> None:
+    from app.subscriptions.reconcile import apply_decision
+
+    versions = await _seed_legacy(database)
+    async with database.session() as session:
+        await apply_decision(
+            session,
+            "a",
+            _command("confirm_currency", evidence_version_ids=versions, currency="USD"),
+        )
+        await session.commit()
+    async with database.session() as session:
+        old = await session.get(EvidenceVersion, ("a", versions[0]))
+        old.valid_to = 2
+        await session.flush()
+        session.add(
+            EvidenceVersion(
+                id="corrected-legacy-0",
+                owner_id="a",
+                source_id="legacy-0",
+                valid_from=2,
+                connection_id="bank-a",
+                card_id="card-a",
+                institution_id="institution",
+                posted_date=date(2026, 1, 5),
+                amount_cents=1200,
+                currency=None,
+                currency_source="legacy_unknown",
+                merchant="Water Utility",
+                descriptor="WATER UTILITY",
+                category="utilities",
+                observed_at=OBSERVED,
+            )
+        )
+        state = await session.get(State, ("a", "state"))
+        state.generation = state.processed_generation = 2
+        await session.commit()
+    async with database.session() as session:
+        current = await load_evidence(session, "a", 2, decision_version=1)
+        assert current[0].version_id == "corrected-legacy-0"
+        assert current[0].currency is None
+        assert current[0].currency_source == "legacy_unknown"
+        assert {row.currency_source for row in current[1:]} == {"owner_confirmed"}
+        with pytest.raises(ValueError):
+            await apply_decision(
+                session,
+                "a",
+                _command(
+                    "confirm_currency",
+                    version=1,
+                    decision_version=1,
+                    generation=2,
+                    evidence_version_ids=(versions[0],),
+                    currency="USD",
+                ),
+            )
+        await session.commit()
+    async with database.session() as session:
+        await apply_decision(
+            session,
+            "a",
+            _command(
+                "confirm_currency",
+                version=1,
+                decision_version=1,
+                generation=2,
+                evidence_version_ids=("corrected-legacy-0",),
+                currency="USD",
+            ),
+        )
+        await session.commit()
+    async with database.session() as session:
+        current = await load_evidence(session, "a", 2, decision_version=2)
+        assert current[0].currency == "USD"
+        assert current[0].currency_source == "owner_confirmed"
+        assert (
+            await session.scalar(select(func.count()).select_from(CurrencyApproval))
+            == 4
+        )
+
+
+async def test_legacy_review_rejects_disconnected_and_explicit_evidence(
+    database,
+) -> None:
+    from app.subscriptions.reconcile import apply_decision
+
+    versions = await _seed_legacy(database)
+    async with database.session() as session:
+        await session.execute(
+            update(BankConnection)
+            .where(BankConnection.id == "bank-a")
+            .values(lifecycle_status="disconnected")
+        )
+        await session.commit()
+    async with database.session() as session:
+        with pytest.raises(ValueError):
+            await apply_decision(
+                session,
+                "a",
+                _command(
+                    "confirm_currency",
+                    evidence_version_ids=(versions[0],),
+                    currency="USD",
+                ),
+            )
+        await session.commit()
+    async with database.session() as session:
+        assert await _count(session, "a") == 0
+        assert (
+            await session.scalar(select(func.count()).select_from(CurrencyApproval))
+            == 0
+        )
+
+
+async def test_legacy_review_rejects_explicit_currency_and_wrong_shape(
+    database,
+) -> None:
+    from app.subscriptions.reconcile import apply_decision
+
+    await _seed(database)
+    for command in (
+        _command(
+            "confirm_currency",
+            evidence_version_ids=("version-source-0",),
+            currency="USD",
+        ),
+        _command(
+            "confirm_currency",
+            evidence_version_ids=("version-source-0",),
+            currency="EUR",
+        ),
+        _command(
+            "confirm_currency",
+            evidence_version_ids=("version-source-0",),
+            currency="USD",
+            name="Unsafe combined edit",
+        ),
+    ):
+        async with database.session() as session:
+            with pytest.raises(ValueError):
+                await apply_decision(session, "a", command)
+            await session.commit()
+    async with database.session() as session:
+        assert await _count(session, "a") == 0
+        assert (
+            await session.scalar(select(func.count()).select_from(CurrencyApproval))
+            == 0
+        )
+
+
+async def test_legacy_review_rejects_mixed_current_stream_currency(database) -> None:
+    from app.subscriptions.reconcile import apply_decision
+
+    versions = await _seed_legacy(database)
+    async with database.session() as session:
+        session.add(
+            Transaction(
+                id="tx-cad",
+                plaid_transaction_id="cad",
+                card_account_id="card-a",
+                name="Water Utility",
+                amount_cents=1200,
+                currency_code="CAD",
+                posted_date=date(2026, 3, 6),
+                pending=False,
+            )
+        )
+        await session.flush()
+        session.add(
+            Source(
+                id="cad",
+                owner_id="a",
+                connection_id="bank-a",
+                card_id="card-a",
+                provider_id="cad",
+            )
+        )
+        await session.flush()
+        session.add(
+            EvidenceVersion(
+                id="version-cad",
+                owner_id="a",
+                source_id="cad",
+                valid_from=1,
+                connection_id="bank-a",
+                card_id="card-a",
+                institution_id="institution",
+                posted_date=date(2026, 3, 6),
+                amount_cents=1200,
+                currency="CAD",
+                currency_source="explicit",
+                merchant="Water Utility",
+                descriptor="WATER UTILITY",
+                category="utilities",
+                observed_at=OBSERVED,
+            )
+        )
+        session.add(
+            Membership(owner_id="a", stream_id="stream", source_id="cad", valid_from=1)
+        )
+        await session.commit()
+    async with database.session() as session:
+        with pytest.raises(ValueError, match="conflicting"):
+            await apply_decision(
+                session,
+                "a",
+                _command(
+                    "confirm_currency",
+                    evidence_version_ids=(versions[0],),
+                    currency="USD",
+                ),
+            )
+        await session.commit()
+    async with database.session() as session:
+        assert await _count(session, "a") == 0
+        assert (
+            await session.scalar(select(func.count()).select_from(CurrencyApproval))
+            == 0
+        )
+
+
+async def test_late_currency_approval_failure_rolls_back_if_caller_commits(
+    database,
+) -> None:
+    from app.subscriptions.reconcile import apply_decision
+
+    versions = await _seed_legacy(database)
+    async with database.session() as session:
+        await session.execute(
+            text("""CREATE TRIGGER test_reject_second_currency_approval
+                BEFORE INSERT ON si_currency_approvals
+                WHEN NEW.evidence_id = 'version-legacy-1'
+                BEGIN SELECT RAISE(ABORT, 'late approval rejection'); END""")
+        )
+        await session.commit()
+    async with database.session() as session:
+        with pytest.raises(IntegrityError, match="late approval rejection"):
+            await apply_decision(
+                session,
+                "a",
+                _command(
+                    "confirm_currency",
+                    evidence_version_ids=versions[:2],
+                    currency="USD",
+                ),
+            )
+        await session.commit()
+    async with database.session() as session:
+        assert await _count(session, "a") == 0
+        assert (
+            await session.scalar(select(func.count()).select_from(CurrencyApproval))
+            == 0
+        )
+        assert (await session.get(State, ("a", "state"))).decision_version == 0
+        assert (await session.get(Stream, ("a", "stream"))).version == 0
 
 
 async def test_cached_stream_cannot_accept_stale_command_after_reconciliation(
