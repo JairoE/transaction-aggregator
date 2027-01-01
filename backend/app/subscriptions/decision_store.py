@@ -7,29 +7,35 @@ instead of treating a displayed estimate as proof of currency or phase.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date
 
 from sqlalchemy import or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models import BankConnection, CardAccount
-from app.reporting.domain import Evidence, Frequency, Money
+from app.reporting.domain import Evidence, Frequency, Money, StreamKind
 from app.reporting.money import is_supported_currency
 
+from .cadence import best_fit, slot_at
+from .confidence import assess
 from .decisions import UNSET, DecisionCommand, DecisionSettings, next_settings
 from .detection import ALGORITHM_VERSION, DetectionConfig, Prediction, detect
-from .grouping import group
+from .eligibility import to_evidence
+from .grouping import Candidate, compatible_price, group
+from .lineage import validate_lineage
+from .merchant import identify
 from .models import (
     Assignment,
     CurrencyApproval,
     Decision,
+    Lineage,
     Membership,
     Source,
     State,
     Stream,
 )
-from .store import load_evidence
+from .store import EvidenceRow, load_evidence
 
 
 class Conflict(ValueError):
@@ -47,6 +53,31 @@ class StreamVersion:
     status: str
     prediction_key: str | None
     decision_version: int
+
+
+_MERGE_UNRESOLVED = (
+    "confirmed",
+    "dismissed",
+    "canceled_on",
+    "cadence_confirmation_pending",
+    "confirmed_frequency",
+    "confirmed_currency",
+    "confirmed_anchor",
+)
+_MERGE_DRIFT = {
+    Frequency.WEEKLY: 2,
+    Frequency.BIWEEKLY: 2,
+    Frequency.MONTHLY: 4,
+    Frequency.QUARTERLY: 4,
+    Frequency.SEMIANNUAL: 4,
+    Frequency.ANNUAL: 7,
+}
+_MERGE_MONTHS = {
+    Frequency.MONTHLY: 1,
+    Frequency.QUARTERLY: 3,
+    Frequency.SEMIANNUAL: 6,
+    Frequency.ANNUAL: 12,
+}
 
 
 def settings_from_row(row: Decision | None, stream_id: str) -> DecisionSettings:
@@ -412,6 +443,412 @@ async def _review_currency(
     )
 
 
+def _merge_shape(command: DecisionCommand) -> set[str]:
+    """Only source IDs selecting duplicate charges may accompany a merge."""
+    ids = command.canonical_ids
+    if (
+        type(command.related_id) is not str
+        or not command.related_id
+        or command.related_id == command.stream_id
+        or type(command.related_version) is not int
+        or command.related_version < 0
+        or type(ids) is not tuple
+        or len(ids) > 256
+        or any(type(identifier) is not str or not identifier for identifier in ids)
+        or len(set(ids)) != len(ids)
+        or command.parts
+        or command.evidence_version_ids
+        or command.currency is not None
+    ):
+        raise ValueError("invalid stream merge")
+    return set(ids)
+
+
+def _merge_choices(
+    command: DecisionCommand,
+    survivor: DecisionSettings,
+    retired: DecisionSettings,
+) -> DecisionSettings:
+    """Take explicit safe choices only for fields the command can express."""
+    if (
+        any(
+            getattr(survivor, field) != getattr(retired, field)
+            for field in _MERGE_UNRESOLVED
+        )
+        or survivor.dismissed
+        or survivor.canceled_on is not None
+    ):
+        raise Conflict("conflicting owner decisions need an explicit choice")
+    chosen = {}
+    for field in ("name", "frequency", "expected"):
+        supplied = getattr(command, field)
+        first, second = getattr(survivor, field), getattr(retired, field)
+        if first == second:
+            if supplied is not UNSET:
+                raise ValueError("merge choice requires an actual owner conflict")
+            chosen[field] = first
+        elif supplied is UNSET:
+            raise Conflict("conflicting owner decisions need an explicit choice")
+        else:
+            chosen[field] = supplied
+    name = chosen["name"]
+    if name is not None:
+        name = name.strip()
+        if not name or len(name) > 120:
+            raise ValueError("invalid merged display name")
+    frequency = Frequency(chosen["frequency"]) if chosen["frequency"] else None
+    expected = chosen["expected"]
+    if expected is not None and (
+        expected.cents <= 0 or not is_supported_currency(expected.currency)
+    ):
+        raise ValueError("invalid merged expected amount")
+    return replace(survivor, name=name, frequency=frequency, expected=expected)
+
+
+def _slot_index(anchor: date, frequency: Frequency, posted: date) -> int | None:
+    """Map a purchase to one exact cadence slot, never a broad date window."""
+    if frequency in _MERGE_MONTHS:
+        elapsed = (posted.year - anchor.year) * 12 + posted.month - anchor.month
+        approximate = elapsed // _MERGE_MONTHS[frequency]
+    else:
+        period = 7 if frequency is Frequency.WEEKLY else 14
+        approximate = (posted - anchor).days // period
+    indices = []
+    for index in range(max(0, approximate - 2), max(0, approximate) + 3):
+        try:
+            slot = slot_at(anchor, frequency, index)
+        except (OverflowError, ValueError):
+            continue
+        if abs((posted - slot).days) <= _MERGE_DRIFT[frequency]:
+            indices.append(index)
+    return indices[0] if len(indices) == 1 else None
+
+
+def _canonical_merge_rows(
+    rows: tuple[EvidenceRow, ...],
+    prediction: Prediction,
+    canonical_ids: set[str],
+    effective_date: date,
+) -> tuple[tuple[Evidence, ...], set[str]]:
+    """Require one explicit canonical source in each overlapping slot."""
+    assert prediction.anchor is not None and prediction.frequency is not None
+    sources = {row.source_id for row in rows}
+    if len(sources) != len(rows) or not canonical_ids <= sources:
+        raise ValueError("canonical IDs must be current source IDs")
+    by_slot: dict[int, set[str]] = {}
+    for row in rows:
+        index = _slot_index(prediction.anchor, prediction.frequency, row.posted_date)
+        if index is None:
+            raise Conflict("merge would combine incompatible cadence slots")
+        by_slot.setdefault(index, set()).add(row.source_id)
+    suppressed = set()
+    for members in by_slot.values():
+        chosen = members & canonical_ids
+        if len(members) == 1:
+            if chosen:
+                raise ValueError("canonical choice is not a duplicate")
+        elif len(chosen) != 1:
+            raise Conflict("choose exactly one canonical charge per duplicate slot")
+        else:
+            suppressed.update(members - chosen)
+    if canonical_ids != {
+        next(iter(members & canonical_ids))
+        for members in by_slot.values()
+        if len(members) > 1
+    }:
+        raise ValueError("canonical choices do not match duplicate slots")
+    evidence = tuple(
+        sorted(
+            (to_evidence(row) for row in rows if row.source_id not in suppressed),
+            key=lambda row: (row.posted_date, row.id),
+        )
+    )
+    if len(evidence) < 2:
+        raise Conflict("merge needs recurring canonical purchases")
+    fit = best_fit(evidence, effective_date)
+    if (
+        fit is None
+        or fit.frequency is not prediction.frequency
+        or fit.unmatched
+        or len(fit.matched) != len(evidence)
+        or fit.longest_gap > 1
+    ):
+        raise Conflict("canonical purchases do not prove one recurrence")
+    judgment = assess(Candidate(prediction.key, evidence, ()), fit, (), effective_date)
+    if (
+        judgment.kind is not prediction.kind
+        or judgment.expected is None
+        or judgment.next_date is None
+        or not is_supported_currency(judgment.expected.currency)
+    ):
+        raise Conflict("canonical purchases do not prove supported spend")
+    return evidence, suppressed
+
+
+async def _merge(
+    session: AsyncSession,
+    owner_id: str,
+    command: DecisionCommand,
+    state: State,
+    survivor: Stream,
+    canonical_ids: set[str],
+) -> tuple[StreamVersion, ...]:
+    """Merge only two current raw detector tracks under one owner savepoint."""
+    if state.processed_date != command.effective_date:
+        raise Conflict("merge needs the current processed date")
+    retired = await session.get(
+        Stream, (owner_id, command.related_id), populate_existing=True
+    )
+    if retired is None:
+        raise NotFound("related stream unavailable")
+    if retired.status == "merged" or retired.version != command.related_version:
+        raise Conflict("related stream version changed")
+    first = await _verified_prediction(
+        session, owner_id, state, survivor, command.effective_date
+    )
+    second = await _verified_prediction(
+        session, owner_id, state, retired, command.effective_date
+    )
+    if first is None or second is None or first.key == second.key:
+        raise Conflict("merge needs two current detector tracks")
+    if (
+        first.kind != second.kind
+        or first.kind
+        not in (StreamKind.SUBSCRIPTION, StreamKind.BILL, StreamKind.INSTALLMENT)
+        or first.frequency is None
+        or first.frequency != second.frequency
+        or first.anchor is None
+        or second.anchor is None
+        or (set(first.duplicate_keys) - {second.key})
+        or (set(second.duplicate_keys) - {first.key})
+    ):
+        raise Conflict("merge detector tracks are incompatible")
+    survivor_choice = await latest_settings(session, owner_id, survivor.id)
+    retired_choice = await latest_settings(session, owner_id, retired.id)
+    chosen = _merge_choices(command, survivor_choice, retired_choice)
+    members = (
+        await session.scalars(
+            select(Membership)
+            .where(
+                Membership.owner_id == owner_id,
+                Membership.stream_id.in_((survivor.id, retired.id)),
+                Membership.valid_to.is_(None),
+            )
+            .execution_options(populate_existing=True)
+        )
+    ).all()
+    expected = {
+        survivor.id: set(first.evidence_ids),
+        retired.id: set(second.evidence_ids),
+    }
+    if (
+        not all(expected.values())
+        or expected[survivor.id] & expected[retired.id]
+        or len(members) != sum(map(len, expected.values()))
+        or any(
+            row.valid_from > state.generation
+            or row.source_id not in expected[row.stream_id]
+            for row in members
+        )
+        or {row.source_id for row in members} != set.union(*expected.values())
+    ):
+        raise Conflict("current stream memberships changed")
+    source_ids = {row.source_id for row in members}
+    visible = await load_evidence(
+        session, owner_id, state.generation, decision_version=state.decision_version
+    )
+    selected = tuple(row for row in visible if row.source_id in source_ids)
+    if len(selected) != len(source_ids) or any(
+        row.valid_to is not None
+        or row.posted_date > command.effective_date
+        or row.amount_cents <= 0
+        or not is_supported_currency(row.currency)
+        or row.currency_source not in ("explicit", "owner_confirmed")
+        for row in selected
+    ):
+        raise Conflict("current posted currency evidence changed")
+    currency = {row.currency for row in selected}
+    merchants = {
+        merchant.key
+        for row in selected
+        if (merchant := identify(to_evidence(row))) is not None
+    }
+    if (
+        len(currency) != 1
+        or len(merchants) != 1
+        or any(identify(to_evidence(row)) is None for row in selected)
+        or not all(
+            compatible_price(selected[0].amount_cents, row.amount_cents)
+            for row in selected
+        )
+    ):
+        raise Conflict("raw merchant, currency or price differs")
+    sources = (
+        await session.scalars(
+            select(Source)
+            .where(Source.owner_id == owner_id, Source.id.in_(source_ids))
+            .execution_options(populate_existing=True)
+        )
+    ).all()
+    provenance = {row.id: row for row in sources}
+    if len(provenance) != len(source_ids) or any(
+        provenance[row.source_id].connection_id != row.connection_id
+        or provenance[row.source_id].card_id != row.card_id
+        for row in selected
+    ):
+        raise Conflict("source card or bank identity changed")
+    assignments = (
+        await session.scalars(
+            select(Assignment)
+            .where(
+                Assignment.owner_id == owner_id, Assignment.source_id.in_(source_ids)
+            )
+            .order_by(Assignment.decision_version, Assignment.id)
+            .execution_options(populate_existing=True)
+        )
+    ).all()
+    latest = {row.source_id: row for row in assignments}
+    if any(
+        source_id in latest
+        and (
+            latest[source_id].action == "exclude"
+            or (
+                latest[source_id].action == "pin"
+                and latest[source_id].stream_id not in (survivor.id, retired.id)
+            )
+        )
+        for source_id in source_ids
+    ):
+        raise Conflict("current source assignment conflicts with merge")
+    if any(
+        credit.amount_cents < 0
+        and credit.currency in currency
+        and (
+            credit.predecessor_id in source_ids
+            or any(
+                credit.card_id == purchase.card_id
+                and 0 <= (credit.posted_date - purchase.posted_date).days <= 120
+                for purchase in selected
+            )
+        )
+        for credit in visible
+    ):
+        raise Conflict("credit near merged purchases needs separate review")
+    canonical, suppressed = _canonical_merge_rows(
+        selected, first, canonical_ids, command.effective_date
+    )
+    if (
+        (chosen.frequency is not None and chosen.frequency is not first.frequency)
+        or (
+            chosen.expected is not None
+            and chosen.expected.currency != next(iter(currency))
+        )
+        or (
+            chosen.confirmed
+            and (
+                chosen.confirmed_frequency is not first.frequency
+                or chosen.confirmed_currency != next(iter(currency))
+                or chosen.confirmed_anchor is None
+                or any(
+                    _slot_index(
+                        chosen.confirmed_anchor,
+                        first.frequency,
+                        row.posted_date,
+                    )
+                    is None
+                    for row in canonical
+                )
+            )
+        )
+    ):
+        raise Conflict("owner forecast choice conflicts with raw cadence or currency")
+    edges = (
+        await session.execute(
+            select(Lineage.parent_id, Lineage.child_id).where(
+                Lineage.owner_id == owner_id
+            )
+        )
+    ).all()
+    validate_lineage(edges, (retired.id, survivor.id))
+    settings = next_settings(chosen, command, None)
+    new_generation = state.generation + 1
+    async with session.begin_nested():
+        session.add(_record(owner_id, "merge", settings))
+        await session.flush()
+        session.add(
+            Lineage(
+                owner_id=owner_id,
+                parent_id=retired.id,
+                child_id=survivor.id,
+                decision_version=settings.version,
+            )
+        )
+        await session.flush()
+        for row in members:
+            if row.stream_id == retired.id:
+                row.valid_to = new_generation
+        await session.flush()
+        for row in members:
+            if row.stream_id == retired.id:
+                session.add(
+                    Membership(
+                        owner_id=owner_id,
+                        stream_id=survivor.id,
+                        source_id=row.source_id,
+                        valid_from=new_generation,
+                    )
+                )
+            session.add(
+                Assignment(
+                    owner_id=owner_id,
+                    source_id=row.source_id,
+                    stream_id=survivor.id,
+                    decision_version=settings.version,
+                    action="exclude" if row.source_id in suppressed else "pin",
+                )
+            )
+        state.generation = new_generation
+        state.decision_version = settings.version
+        survivor.version += 1
+        survivor.status = "unsupported"
+        survivor.next_date = None
+        survivor.expected_cents = None
+        survivor.expected_currency = None
+        retired.version += 1
+        retired.status = "merged"
+        retired.survivor_id = survivor.id
+        for field in (
+            "prediction_key",
+            "kind",
+            "confidence",
+            "frequency",
+            "anchor",
+            "next_date",
+            "expected_cents",
+            "expected_currency",
+            "reasons",
+            "duplicate_keys",
+        ):
+            setattr(retired, field, None)
+        await session.flush()
+    return (
+        StreamVersion(
+            survivor.id,
+            survivor.version,
+            survivor.status,
+            survivor.prediction_key,
+            state.decision_version,
+        ),
+        StreamVersion(
+            retired.id,
+            retired.version,
+            retired.status,
+            retired.prediction_key,
+            state.decision_version,
+        ),
+    )
+
+
 async def apply_decision(
     session: AsyncSession, owner_id: str, command: DecisionCommand
 ) -> tuple[StreamVersion, ...]:
@@ -423,18 +860,24 @@ async def apply_decision(
         "cancel",
         "edit",
         "confirm_currency",
+        "merge",
     }:
         raise ValueError("decision action requires its own guarded writer")
+    canonical_ids = _merge_shape(command) if command.action == "merge" else None
     review_ids = (
         _currency_review_ids(command) if command.action == "confirm_currency" else None
     )
-    if review_ids is None and (
-        command.related_id is not None
-        or command.related_version is not None
-        or command.canonical_ids
-        or command.parts
-        or command.evidence_version_ids
-        or command.currency is not None
+    if (
+        review_ids is None
+        and canonical_ids is None
+        and (
+            command.related_id is not None
+            or command.related_version is not None
+            or command.canonical_ids
+            or command.parts
+            or command.evidence_version_ids
+            or command.currency is not None
+        )
     ):
         raise ValueError("unexpected decision fields")
     state = await _locked_state(session, owner_id)
@@ -455,6 +898,8 @@ async def apply_decision(
         raise NotFound("stream unavailable")
     if stream.version != command.version or stream.status == "merged":
         raise Conflict("stream version changed")
+    if canonical_ids is not None:
+        return await _merge(session, owner_id, command, state, stream, canonical_ids)
     if review_ids is not None:
         return await _review_currency(
             session, owner_id, command, state, stream, review_ids
