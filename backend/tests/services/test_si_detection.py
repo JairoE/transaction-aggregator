@@ -236,6 +236,23 @@ def test_introductory_price_is_explained_and_not_high():
     )
 
 
+def test_two_charges_at_lower_new_price_are_a_sustained_decrease():
+    rows = [
+        posting(str(month), date(2026, month, 5), amount)
+        for month, amount in zip((1, 2, 3), (1600, 1200, 1200), strict=True)
+    ]
+    (result,) = predict(rows, date(2026, 3, 10))
+    assert result.kind is StreamKind.SUBSCRIPTION
+    assert result.confidence is Confidence.HIGH
+    assert result.expected.cents == 1200
+    assert "price_step_sustained" in codes(result)
+    assert "introductory_price_possible" not in codes(result)
+    assert any(
+        reason.code == "price_change" and dict(reason.facts)["delta_cents"] == -400
+        for reason in result.reasons
+    )
+
+
 def test_single_out_of_band_price_step_is_provisional():
     rows = [posting("a", date(2026, 1, 5), 1200), posting("b", date(2026, 2, 5), 1600)]
     (result,) = predict(rows, date(2026, 2, 10))

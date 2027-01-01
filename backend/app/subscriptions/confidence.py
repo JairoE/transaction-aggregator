@@ -97,6 +97,7 @@ def _pricing(rows: tuple[Evidence, ...]) -> tuple[str, tuple[Reason, ...]]:
     if (
         len(rows) >= 3
         and first == 1
+        and baseline < new_level
         and all(compatible_price(new_level, amount) for amount in amounts[1:])
     ):
         return "introductory", changes + (Reason("introductory_price_possible"),)
