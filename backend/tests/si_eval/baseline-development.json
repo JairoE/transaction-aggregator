@@ -1,6 +1,6 @@
 {
-  "algorithm_version": "1",
-  "classifier_source_head": "a95470be5cf711f61fe32c0691e74f0ea63e20eb",
+  "algorithm_version": "2",
+  "classifier_source_head": "e243131f6319cd4ac59a371b3a45066c373589d5",
   "config": {
     "min_high_coverage_percent": 80,
     "min_high_observations": 3,
@@ -8,53 +8,53 @@
   },
   "dataset_version": "v1",
   "dirty": false,
-  "evaluated_at_utc": "2027-01-01T00:25:47.596007+00:00",
+  "evaluated_at_utc": "2027-01-01T00:38:31.558126+00:00",
   "gates": {
     "observed_monthly_errors": {
-      "CAD": 0.21413427107094482,
-      "EUR": 0.18952716483685061,
-      "USD": 0.31349038136140805
+      "CAD": 0.10934337990920762,
+      "EUR": 0.10513583290042988,
+      "USD": 0.16519735846343148
     },
     "observed_monthly_median_days": 1.0,
     "passed": false,
     "results": {
-      "eligible_recall": false,
+      "eligible_recall": true,
       "high_confidence_precision": true,
       "monthly_portfolio_relative_error": false,
       "monthly_renewal_median_days": true
     }
   },
-  "git_sha": "f02ab1e1774515b80a748fec22681e231ebd1c7d",
-  "note": "Accepted SI-02D synthetic development baseline. Eligible recall and monthly portfolio error miss their stated targets. Held-out scoring and production accuracy are not claimed.",
+  "git_sha": "1b415499b5832d31cc75a909c8c2b21fa1ce6bd3",
+  "note": "Accepted SI-02D version 2 synthetic development baseline. Precision, eligible recall and monthly renewal median meet target; monthly portfolio error does not. The scenario tags overlap and their error sums are not additive. Nonrenewing/cancelled projections need lifecycle handling; concurrent and duplicate plans stay out of automatic totals; changed-merchant fragments remain. Held-out scoring and production accuracy are not claimed.",
   "primary": {
     "automatic": {
       "all_subscription_recall": {
         "denominator": 792,
-        "numerator": 578,
-        "rate": 0.7297979797979798,
+        "numerator": 705,
+        "rate": 0.8901515151515151,
         "wilson_95": [
-          0.697817036280698,
-          0.7595604928309266
+          0.8664616153713443,
+          0.910074958779711
         ]
       },
       "eligible_recall": {
         "denominator": 744,
-        "numerator": 578,
-        "rate": 0.7768817204301075,
+        "numerator": 705,
+        "rate": 0.9475806451612904,
         "wilson_95": [
-          0.7455862970254532,
-          0.80533261117429
+          0.9291435389449317,
+          0.9614195505235853
         ]
       },
       "extra_unmatched_inclusions": 5,
-      "f1": 0.8711379050489827,
+      "f1": 0.969738651994498,
       "false_negative_rate": {
         "denominator": 744,
-        "numerator": 166,
-        "rate": 0.22311827956989247,
+        "numerator": 39,
+        "rate": 0.05241935483870968,
         "wilson_95": [
-          0.19466738882571,
-          0.25441370297454685
+          0.03858044947641477,
+          0.07085646105506836
         ]
       },
       "negative_track_false_positive_rate": {
@@ -67,12 +67,12 @@
         ]
       },
       "precision": {
-        "denominator": 583,
-        "numerator": 578,
-        "rate": 0.9914236706689536,
+        "denominator": 710,
+        "numerator": 705,
+        "rate": 0.9929577464788732,
         "wilson_95": [
-          0.9800823313138053,
-          0.9963313003193283
+          0.9836215693843947,
+          0.9969883284442337
         ]
       }
     },
@@ -180,36 +180,36 @@
     "portfolio": {
       "annual": {
         "CAD": {
-          "absolute_error_cents": 5590768,
+          "absolute_error_cents": 2854802,
           "absolute_truth_cents": 26108781,
-          "relative_error": 0.21413362806942232
+          "relative_error": 0.10934260010070941
         },
         "EUR": {
-          "absolute_error_cents": 5218628,
+          "absolute_error_cents": 2894921,
           "absolute_truth_cents": 27534952,
-          "relative_error": 0.18952740502325915
+          "relative_error": 0.10513622831083926
         },
         "USD": {
-          "absolute_error_cents": 14962480,
+          "absolute_error_cents": 7884623,
           "absolute_truth_cents": 47728632,
-          "relative_error": 0.31349065273859095
+          "relative_error": 0.16519691995362448
         }
       },
       "monthly": {
         "CAD": {
-          "absolute_error_cents": 465899,
+          "absolute_error_cents": 237902,
           "absolute_truth_cents": 2175733,
-          "relative_error": 0.21413427107094482
+          "relative_error": 0.10934337990920762
         },
         "EUR": {
-          "absolute_error_cents": 434886,
+          "absolute_error_cents": 241243,
           "absolute_truth_cents": 2294584,
-          "relative_error": 0.18952716483685061
+          "relative_error": 0.10513583290042988
         },
         "USD": {
-          "absolute_error_cents": 1246871,
+          "absolute_error_cents": 657053,
           "absolute_truth_cents": 3977382,
-          "relative_error": 0.31349038136140805
+          "relative_error": 0.16519735846343148
         }
       }
     },
@@ -283,7 +283,7 @@
       "cases": 1584,
       "cutoffs": 1584,
       "eligible_truths": 744,
-      "included_predictions": 583,
+      "included_predictions": 710,
       "negative_truths": 792,
       "predictions": 1770,
       "primary_frequency": {
@@ -294,7 +294,7 @@
         "semiannual": 264,
         "weekly": 264
       },
-      "related_included_predictions": 28,
+      "related_included_predictions": 33,
       "related_noncanonical_inclusions": 0,
       "related_predictions": 72,
       "related_truth_tracks": 72,
@@ -303,15 +303,95 @@
     }
   },
   "primary_miss_case_counts": {
-    "eligible_misses": 166,
+    "eligible_misses": 39,
     "extra_unmatched_inclusions": 5,
     "false_positive_inclusions": 5,
     "forecast_missing": 57
   },
   "scenario_count": 39,
+  "scenario_monthly_error_diagnosis": {
+    "changed_merchants": {
+      "monthly_error_cents_by_currency": {
+        "CAD": 9829,
+        "EUR": 1382,
+        "USD": 53824
+      },
+      "monthly_truth_cents_by_currency": {
+        "CAD": 15655,
+        "EUR": 8360,
+        "USD": 167139
+      },
+      "primary_cutoffs": 18
+    },
+    "duplicates": {
+      "monthly_error_cents_by_currency": {
+        "CAD": 18303,
+        "EUR": 37255,
+        "USD": 139540
+      },
+      "monthly_truth_cents_by_currency": {
+        "CAD": 18303,
+        "EUR": 37255,
+        "USD": 139540
+      },
+      "primary_cutoffs": 18
+    },
+    "nonrenewing": {
+      "monthly_error_cents_by_currency": {
+        "CAD": 119713,
+        "EUR": 50798,
+        "USD": 239331
+      },
+      "monthly_truth_cents_by_currency": {
+        "CAD": 0,
+        "EUR": 0,
+        "USD": 0
+      },
+      "primary_cutoffs": 37
+    },
+    "possible_cancellation": {
+      "monthly_error_cents_by_currency": {
+        "CAD": 70490,
+        "EUR": 44002,
+        "USD": 124243
+      },
+      "monthly_truth_cents_by_currency": {
+        "CAD": 0,
+        "EUR": 0,
+        "USD": 0
+      },
+      "primary_cutoffs": 19
+    },
+    "simultaneous_plans": {
+      "monthly_error_cents_by_currency": {
+        "CAD": 88599,
+        "EUR": 150856,
+        "USD": 218788
+      },
+      "monthly_truth_cents_by_currency": {
+        "CAD": 113579,
+        "EUR": 424897,
+        "USD": 345007
+      },
+      "primary_cutoffs": 36
+    },
+    "two_charge_annual": {
+      "monthly_error_cents_by_currency": {
+        "CAD": 1458,
+        "EUR": 952,
+        "USD": 5570
+      },
+      "monthly_truth_cents_by_currency": {
+        "CAD": 1458,
+        "EUR": 952,
+        "USD": 5570
+      },
+      "primary_cutoffs": 12
+    }
+  },
   "seed": 1103,
   "split": "development",
-  "status": "accepted_si_02d_development_baseline_gates_failed",
+  "status": "accepted_si_02d_v2_development_baseline_portfolio_gate_failed",
   "temporal_cutoffs": 3318,
   "thresholds": {
     "eligible_recall": 0.9,
