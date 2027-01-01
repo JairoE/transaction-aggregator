@@ -33,6 +33,7 @@ from .decision_store import (
     _split_prediction,
     apply_decision as _apply_decision,
     apply_merge_exclusion_release as _apply_merge_exclusion_release,
+    apply_released_correction as _apply_released_correction,
     apply_split_source_resolution as _apply_split_source_resolution,
     settings_from_row,
 )
@@ -40,6 +41,7 @@ from .decisions import (
     DecisionCommand,
     DecisionSettings,
     ResolveMergeExclusionCommand,
+    ResolveReleasedCorrectionCommand,
     SplitSourceResolutionCommand,
 )
 from .detection import ALGORITHM_VERSION, DetectionConfig, Prediction, detect
@@ -809,24 +811,59 @@ async def _pins(
         )
     ).all()
     latest = {row.source_id: row for row in rows}
-    excluded_versions = {
-        row.decision_version for row in latest.values() if row.action == "exclude"
-    }
-    merge_versions = (
-        set(
-            (
-                await session.scalars(
-                    select(Decision.version).where(
-                        Decision.owner_id == owner_id,
-                        Decision.action == "merge",
-                        Decision.version.in_(excluded_versions),
-                    )
+    merge_decisions = {
+        (row.stream_id, row.version)
+        for row in (
+            await session.scalars(
+                select(Decision).where(
+                    Decision.owner_id == owner_id, Decision.action == "merge"
                 )
-            ).all()
-        )
-        if excluded_versions
-        else set()
-    )
+            )
+        ).all()
+    }
+    structural = {
+        (edge.child_id, edge.decision_version)
+        for edge in (
+            await session.scalars(select(Lineage).where(Lineage.owner_id == owner_id))
+        ).all()
+        if (edge.child_id, edge.decision_version) in merge_decisions
+    }
+    historical_exclusions: dict[tuple[str, str], set[int]] = {}
+    historical_releases = {
+        (choice.source_id, choice.stream_id)
+        for choice in rows
+        if choice.action == "release"
+    }
+    for choice in rows:
+        if (
+            choice.action == "exclude"
+            and (choice.stream_id, choice.decision_version) in structural
+        ):
+            historical_exclusions.setdefault(
+                (choice.source_id, choice.stream_id), set()
+            ).add(choice.decision_version)
+    merge_excluded = {}
+    for source_id, row in latest.items():
+        if row.action != "exclude":
+            continue
+        original = historical_exclusions.get((source_id, row.stream_id), set())
+        if len(original) > 1:
+            raise Conflict("excluded source has ambiguous merge history")
+        if original:
+            merge_excluded[source_id] = next(iter(original))
+        else:
+            choice = await session.scalar(
+                select(Decision).where(
+                    Decision.owner_id == owner_id,
+                    Decision.version == row.decision_version,
+                )
+            )
+            if (
+                choice is not None
+                and choice.action == "edit"
+                and (source_id, row.stream_id) in historical_releases
+            ):
+                raise Conflict("renewed exclusion lacks structural merge proof")
     return (
         {
             source_id: row.stream_id
@@ -834,11 +871,7 @@ async def _pins(
             if row.action == "pin"
         },
         {source_id for source_id, row in latest.items() if row.action == "exclude"},
-        {
-            source_id: row.decision_version
-            for source_id, row in latest.items()
-            if row.action == "exclude" and row.decision_version in merge_versions
-        },
+        merge_excluded,
         set(latest),
         {
             source_id: row.stream_id
@@ -1644,6 +1677,25 @@ async def reconcile(
         raise Conflict("evidence generation changed")
     if state.processed_date is not None and as_of < state.processed_date:
         raise Conflict("processed date advanced")
+    latest_choice = await session.scalar(
+        select(Decision).where(
+            Decision.owner_id == owner_id,
+            Decision.version == state.decision_version,
+        )
+    )
+    if (
+        latest_choice is not None
+        and latest_choice.action == "edit"
+        and latest_choice.effective_date > as_of
+        and await session.scalar(
+            select(Assignment.id).where(
+                Assignment.owner_id == owner_id,
+                Assignment.decision_version == latest_choice.version,
+            )
+        )
+        is not None
+    ):
+        raise Conflict("released correction date is not yet effective")
     versions = {(p.algorithm_version, p.config_version) for p in predictions}
     if len(versions) > 1:
         raise ValueError("mixed prediction revisions")
@@ -1740,7 +1792,7 @@ async def reconcile(
             for row in all_memberships
             if row.source_id == source_id
             and row.stream_id != old_survivor
-            and row.valid_from <= prior_generation
+            and row.valid_from <= generation
             and (review_stream := stream_by_id.get(row.stream_id)) is not None
             and review_stream.status != "merged"
         ]
@@ -1764,6 +1816,7 @@ async def reconcile(
             # A later correction, including one after disappearance, needs an
             # exact owner choice before old review consent can count its money.
             raise Conflict("released source evidence changed")
+        pins[source_id] = max(reviewed, key=lambda row: row.valid_from).stream_id
     prior_expected = _prior_detected_expected(
         prior_evidence, prior_day, state.config_version or "1"
     )
@@ -2299,6 +2352,18 @@ async def apply_merge_exclusion_release(
     """Release corrected duplicate versions for a separate money-null review."""
     try:
         return await _apply_merge_exclusion_release(session, owner_id, command)
+    except DecisionConflict as exc:
+        raise Conflict(str(exc)) from exc
+    except DecisionNotFound as exc:
+        raise NotFound(str(exc)) from exc
+
+
+async def apply_released_correction(
+    session: AsyncSession, owner_id: str, command: ResolveReleasedCorrectionCommand
+) -> tuple[StreamVersion, StreamVersion]:
+    """Rereview changed release evidence or restore an exact old duplicate."""
+    try:
+        return await _apply_released_correction(session, owner_id, command)
     except DecisionConflict as exc:
         raise Conflict(str(exc)) from exc
     except DecisionNotFound as exc:

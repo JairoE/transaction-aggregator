@@ -1,0 +1,475 @@
+"""Failure boundaries for exact released-source correction choices."""
+
+from datetime import timedelta
+
+import pytest
+from sqlalchemy import func, select, text
+from sqlalchemy.exc import IntegrityError
+
+from app.models import BankConnection, Transaction
+from app.subscriptions.models import (
+    Assignment,
+    Decision,
+    EvidenceVersion,
+    Membership,
+    State,
+    Stream,
+)
+from app.subscriptions.reconcile import (
+    Conflict,
+    NotFound,
+    apply_merge_exclusion_release,
+    apply_released_correction,
+)
+from tests.services.test_si_merge import (
+    DAY,
+    OBSERVED,
+    _merged_corrected,
+    _release_command,
+)
+from tests.services.test_si_released_correction import (
+    _change_released,
+    _command,
+    _drain,
+    _released_review,
+)
+
+
+async def _counts(session) -> tuple[int, int, int]:
+    result = []
+    for model in (Decision, Assignment, Membership):
+        result.append(
+            int(
+                await session.scalar(
+                    select(func.count())
+                    .select_from(model)
+                    .where(model.owner_id == "owner")
+                )
+            )
+        )
+    return tuple(result)
+
+
+@pytest.mark.asyncio
+async def test_absent_then_changed_release_can_rereview_without_minting_identity(
+    database,
+) -> None:
+    review_id = await _released_review(database, confirmed=True)
+    async with database.session() as session:
+        for source in ("b-1", "b-2", "b-3"):
+            old = await session.get(EvidenceVersion, ("owner", f"corrected-{source}"))
+            assert old is not None
+            old.valid_to = 4
+        state = await session.get(State, ("owner", "state"))
+        assert state is not None
+        state.generation = 4
+        await session.commit()
+    await _drain(database, 4, 3)
+    async with database.session() as session:
+        for source in ("b-1", "b-2", "b-3"):
+            old = await session.get(EvidenceVersion, ("owner", f"corrected-{source}"))
+            tx = await session.get(Transaction, f"tx-{source}")
+            assert old is not None and tx is not None
+            tx.amount_cents = 5000
+            tx.name = "Third Vendor"
+            session.add(
+                EvidenceVersion(
+                    owner_id="owner",
+                    id=f"returned-{source}",
+                    source_id=source,
+                    valid_from=5,
+                    connection_id=old.connection_id,
+                    card_id=old.card_id,
+                    institution_id=old.institution_id,
+                    posted_date=old.posted_date,
+                    amount_cents=5000,
+                    currency=old.currency,
+                    currency_source=old.currency_source,
+                    merchant="Third Vendor",
+                    descriptor="THIRD VENDOR",
+                    category=old.category,
+                    observed_at=OBSERVED + timedelta(days=1),
+                )
+            )
+        state = await session.get(State, ("owner", "state"))
+        assert state is not None
+        state.generation = 5
+        await session.commit()
+    with pytest.raises(Conflict, match="released source evidence changed"):
+        await _drain(database, 5, 3)
+    async with database.session() as session:
+        command = await _command(
+            session,
+            review_id,
+            "rereview",
+            generation=5,
+            evidence_version_ids=tuple(f"returned-b-{month}" for month in (1, 2, 3)),
+        )
+        await apply_released_correction(session, "owner", command)
+        await session.commit()
+    await _drain(database, 5, 4)
+    async with database.session() as session:
+        state = await session.get(State, ("owner", "state"))
+        review = await session.get(Stream, ("owner", review_id))
+        survivor = await session.get(Stream, ("owner", "left"))
+        assert state is not None and review is not None and survivor is not None
+        assert state.processed_generation == 5
+        assert review.expected_cents is None and survivor.expected_cents == 1200
+        assigned = (
+            await session.scalars(
+                select(Membership).where(
+                    Membership.owner_id == "owner", Membership.valid_to.is_(None)
+                )
+            )
+        ).all()
+        assert {
+            row.stream_id for row in assigned if row.source_id.startswith("b-")
+        } == {review_id}
+
+
+@pytest.mark.parametrize(
+    "override",
+    [
+        {"generation": 3},
+        {"decision_version": 2},
+        {"survivor_version": 0},
+        {"review_version": 0},
+        {"survivor_id": "foreign"},
+        {"review_id": "foreign"},
+        {"evidence_version_ids": ("corrected-b-1", "again-b-2", "again-b-3")},
+        {"evidence_version_ids": ("again-b-1",)},
+    ],
+)
+@pytest.mark.asyncio
+async def test_released_correction_rejects_stale_foreign_and_partial_versions(
+    database, override
+) -> None:
+    review_id = await _released_review(database, confirmed=True)
+    await _change_released(database, "Third Vendor", 5000)
+    async with database.session() as session:
+        command = await _command(session, review_id, "rereview", **override)
+        with pytest.raises((Conflict, NotFound, ValueError)):
+            await apply_released_correction(session, "owner", command)
+        await session.commit()
+    async with database.session() as session:
+        state = await session.get(State, ("owner", "state"))
+        assert state is not None
+        assert (state.processed_generation, state.decision_version) == (3, 3)
+        assert (
+            await session.scalar(
+                select(func.count())
+                .select_from(Decision)
+                .where(Decision.owner_id == "owner")
+            )
+        ) == 3
+
+
+@pytest.mark.asyncio
+async def test_released_correction_rejects_wrong_disposition_or_repeat(
+    database,
+) -> None:
+    review_id = await _released_review(database, confirmed=True)
+    await _change_released(database, "Third Vendor", 5000)
+    async with database.session() as session:
+        with pytest.raises(Conflict):
+            await apply_released_correction(
+                session, "owner", await _command(session, review_id, "keep_duplicate")
+            )
+        await session.commit()
+    async with database.session() as session:
+        await apply_released_correction(
+            session, "owner", await _command(session, review_id, "rereview")
+        )
+        await session.commit()
+    async with database.session() as session:
+        with pytest.raises(Conflict):
+            await apply_released_correction(
+                session, "owner", await _command(session, review_id, "rereview")
+            )
+        await session.commit()
+
+
+@pytest.mark.parametrize(
+    ("merchant", "amount"),
+    [("Third Vendor", 1200), ("Different Vendor", 5000)],
+)
+@pytest.mark.asyncio
+async def test_merchant_only_or_amount_only_correction_needs_new_review(
+    database, merchant, amount
+) -> None:
+    review_id = await _released_review(database, confirmed=False)
+    await _change_released(database, merchant, amount)
+    with pytest.raises(Conflict, match="released source evidence changed"):
+        await _drain(database, 4, 2)
+    async with database.session() as session:
+        await apply_released_correction(
+            session, "owner", await _command(session, review_id, "rereview")
+        )
+        await session.commit()
+    await _drain(database, 4, 3)
+    async with database.session() as session:
+        review = await session.get(Stream, ("owner", review_id))
+        assert review is not None
+        assert review.expected_cents is None and review.next_date is None
+
+
+@pytest.mark.asyncio
+async def test_released_correction_rejects_disconnected_bank_without_writes(
+    database,
+) -> None:
+    review_id = await _released_review(database, confirmed=True)
+    await _change_released(database, "Third Vendor", 5000)
+    async with database.session() as session:
+        bank = await session.get(BankConnection, "bank")
+        assert bank is not None
+        bank.lifecycle_status = "removed"
+        await session.commit()
+    async with database.session() as session:
+        with pytest.raises(Conflict):
+            await apply_released_correction(
+                session, "owner", await _command(session, review_id, "rereview")
+            )
+        await session.commit()
+    async with database.session() as session:
+        state = await session.get(State, ("owner", "state"))
+        assert state is not None and state.decision_version == 3
+
+
+@pytest.mark.asyncio
+async def test_released_correction_rejects_simultaneous_canonical_change(
+    database,
+) -> None:
+    review_id = await _released_review(database, confirmed=True)
+    await _change_released(database, "Third Vendor", 5000)
+    async with database.session() as session:
+        old = await session.get(EvidenceVersion, ("owner", "version-a-1"))
+        tx = await session.get(Transaction, "tx-a-1")
+        assert old is not None and tx is not None
+        old.valid_to = 4
+        tx.name = "Another Vendor"
+        session.add(
+            EvidenceVersion(
+                owner_id="owner",
+                id="changed-a-1",
+                source_id="a-1",
+                valid_from=4,
+                connection_id=old.connection_id,
+                card_id=old.card_id,
+                institution_id=old.institution_id,
+                posted_date=old.posted_date,
+                amount_cents=old.amount_cents,
+                currency=old.currency,
+                currency_source=old.currency_source,
+                merchant="Another Vendor",
+                descriptor="ANOTHER VENDOR",
+                category=old.category,
+                observed_at=OBSERVED + timedelta(days=1),
+            )
+        )
+        await session.commit()
+    async with database.session() as session:
+        with pytest.raises(Conflict, match="canonical evidence changed"):
+            await apply_released_correction(
+                session, "owner", await _command(session, review_id, "rereview")
+            )
+        await session.commit()
+
+
+@pytest.mark.asyncio
+async def test_released_correction_reset_cannot_drain_before_effective_date(
+    database,
+) -> None:
+    review_id = await _released_review(database, confirmed=True)
+    await _change_released(database, "Third Vendor", 5000)
+    async with database.session() as session:
+        await apply_released_correction(
+            session,
+            "owner",
+            await _command(
+                session, review_id, "rereview", effective_date=DAY + timedelta(days=1)
+            ),
+        )
+        await session.commit()
+    with pytest.raises(Conflict, match="date is not yet effective"):
+        await _drain(database, 4, 4)
+
+
+@pytest.mark.asyncio
+async def test_renewed_duplicate_can_later_be_rereviewed_as_distinct_plan(
+    database,
+) -> None:
+    review_id = await _released_review(database, confirmed=True)
+    await _change_released(database, "Streamly", 1200)
+    async with database.session() as session:
+        await apply_released_correction(
+            session, "owner", await _command(session, review_id, "keep_duplicate")
+        )
+        await session.commit()
+    await _drain(database, 4, 4)
+    async with database.session() as session:
+        for source in ("b-1", "b-2", "b-3"):
+            old = await session.get(EvidenceVersion, ("owner", f"again-{source}"))
+            tx = await session.get(Transaction, f"tx-{source}")
+            assert old is not None and tx is not None
+            old.valid_to = 5
+            tx.amount_cents = 5000
+            tx.name = "Third Vendor"
+            session.add(
+                EvidenceVersion(
+                    owner_id="owner",
+                    id=f"later-{source}",
+                    source_id=source,
+                    valid_from=5,
+                    connection_id=old.connection_id,
+                    card_id=old.card_id,
+                    institution_id=old.institution_id,
+                    posted_date=old.posted_date,
+                    amount_cents=5000,
+                    currency=old.currency,
+                    currency_source=old.currency_source,
+                    merchant="Third Vendor",
+                    descriptor="THIRD VENDOR",
+                    category=old.category,
+                    observed_at=OBSERVED + timedelta(days=2),
+                )
+            )
+        state = await session.get(State, ("owner", "state"))
+        assert state is not None
+        state.generation = 5
+        await session.commit()
+    with pytest.raises(Conflict, match="excluded source evidence changed"):
+        await _drain(database, 5, 4)
+    async with database.session() as session:
+        await apply_released_correction(
+            session,
+            "owner",
+            await _command(
+                session,
+                review_id,
+                "rereview",
+                generation=5,
+                evidence_version_ids=tuple(f"later-b-{month}" for month in (1, 2, 3)),
+            ),
+        )
+        await session.commit()
+    await _drain(database, 5, 5)
+    async with database.session() as session:
+        review = await session.get(Stream, ("owner", review_id))
+        survivor = await session.get(Stream, ("owner", "left"))
+        assert review is not None and survivor is not None
+        assert review.expected_cents is None and survivor.expected_cents == 1200
+
+
+@pytest.mark.asyncio
+async def test_singleton_release_can_restore_duplicate_among_excluded_siblings(
+    database,
+) -> None:
+    await _merged_corrected(database, corrected_sources=("b-2",))
+    async with database.session() as session:
+        await apply_merge_exclusion_release(
+            session, "owner", await _release_command(session, ("b-2",))
+        )
+        await session.commit()
+    await _drain(database, 3, 2)
+    async with database.session() as session:
+        review = (
+            await session.scalars(
+                select(Stream).where(
+                    Stream.owner_id == "owner", Stream.id.not_in(("left", "right"))
+                )
+            )
+        ).one()
+        review_id = review.id
+        old = await session.get(EvidenceVersion, ("owner", "corrected-b-2"))
+        tx = await session.get(Transaction, "tx-b-2")
+        assert old is not None and tx is not None
+        old.valid_to = 4
+        tx.name = "Streamly"
+        session.add(
+            EvidenceVersion(
+                owner_id="owner",
+                id="again-b-2",
+                source_id="b-2",
+                valid_from=4,
+                connection_id=old.connection_id,
+                card_id=old.card_id,
+                institution_id=old.institution_id,
+                posted_date=old.posted_date,
+                amount_cents=1200,
+                currency=old.currency,
+                currency_source=old.currency_source,
+                merchant="Streamly",
+                descriptor="STREAMLY",
+                category=old.category,
+                observed_at=OBSERVED + timedelta(days=1),
+            )
+        )
+        state = await session.get(State, ("owner", "state"))
+        assert state is not None
+        state.generation = 4
+        await session.commit()
+    with pytest.raises(Conflict, match="released source evidence changed"):
+        await _drain(database, 4, 2)
+    async with database.session() as session:
+        await apply_released_correction(
+            session,
+            "owner",
+            await _command(
+                session,
+                review_id,
+                "keep_duplicate",
+                evidence_version_ids=("again-b-2",),
+            ),
+        )
+        await session.commit()
+    await _drain(database, 4, 3)
+    async with database.session() as session:
+        survivor = await session.get(Stream, ("owner", "left"))
+        review = await session.get(Stream, ("owner", review_id))
+        assert survivor is not None and review is not None
+        assert survivor.expected_cents == 1200 and review.expected_cents is None
+
+
+@pytest.mark.asyncio
+async def test_late_released_correction_failure_rolls_back_after_caught_error(
+    database,
+) -> None:
+    review_id = await _released_review(database, confirmed=True)
+    await _change_released(database, "Third Vendor", 5000)
+    async with database.session() as session:
+        before = await _counts(session)
+        old_review = await session.get(Stream, ("owner", review_id))
+        old_survivor = await session.get(Stream, ("owner", "left"))
+        assert old_review is not None and old_survivor is not None
+        old_versions = (old_review.version, old_survivor.version)
+        await session.execute(
+            text("""CREATE TRIGGER test_reject_released_correction
+                BEFORE INSERT ON si_memberships
+                WHEN NEW.valid_from = 4 AND NEW.source_id = 'b-2'
+                BEGIN SELECT RAISE(ABORT, 'late correction rejection'); END""")
+        )
+        await session.commit()
+    async with database.session() as session:
+        with pytest.raises(IntegrityError, match="late correction rejection"):
+            await apply_released_correction(
+                session, "owner", await _command(session, review_id, "rereview")
+            )
+        await session.commit()
+    async with database.session() as session:
+        after = await _counts(session)
+        state = await session.get(State, ("owner", "state"))
+        review = await session.get(Stream, ("owner", review_id))
+        survivor = await session.get(Stream, ("owner", "left"))
+        assert state is not None and review is not None and survivor is not None
+        assert after == before
+        assert (
+            state.generation,
+            state.processed_generation,
+            state.decision_version,
+        ) == (
+            4,
+            3,
+            3,
+        )
+        assert (review.version, survivor.version) == old_versions
+        assert review.expected_cents == 1200
