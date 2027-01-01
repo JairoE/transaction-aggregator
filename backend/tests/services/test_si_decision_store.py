@@ -223,6 +223,79 @@ async def test_confirm_round_trip_and_stale_owner_stream_fences(database) -> Non
         assert (await session.get(State, ("b", "state"))).decision_version == 0
 
 
+async def test_cached_stream_cannot_accept_stale_command_after_reconciliation(
+    database,
+) -> None:
+    from app.subscriptions.decision_store import Conflict, apply_decision
+
+    await _seed(database)
+    async with database.session() as stale:
+        cached_state = await stale.get(State, ("a", "state"))
+        cached_stream = await stale.get(Stream, ("a", "stream"))
+        assert cached_state.decision_version == 0
+        assert cached_stream.version == 0
+        await stale.commit()  # Keep ORM objects but release the SQLite read snapshot.
+
+        async with database.session() as newer:
+            stream = await newer.get(Stream, ("a", "stream"))
+            stream.version = 1
+            stream.expected_cents = 1500
+            stream.next_date = date(2026, 4, 5)
+            await newer.commit()
+
+        with pytest.raises(Conflict, match="stream version"):
+            await apply_decision(stale, "a", _command("dismiss"))
+        await stale.commit()  # A rejected command must be safe even if caller commits.
+
+    async with database.session() as session:
+        stream = await session.get(Stream, ("a", "stream"))
+        state = await session.get(State, ("a", "state"))
+        other = await session.get(Stream, ("b", "stream"))
+        assert (stream.version, stream.expected_cents, stream.next_date) == (
+            1,
+            1500,
+            date(2026, 4, 5),
+        )
+        assert state.decision_version == 0 and await _count(session, "a") == 0
+        assert other.version == 0 and other.expected_cents == 1200
+
+
+async def test_cached_owner_state_cannot_accept_stale_decision_version(
+    database,
+) -> None:
+    from app.subscriptions.decision_store import Conflict, apply_decision
+
+    await _seed(database)
+    async with database.session() as session:
+        session.add(Stream(owner_id="a", id="other", status="unsupported"))
+        await session.commit()
+
+    async with database.session() as stale:
+        cached_state = await stale.get(State, ("a", "state"))
+        assert cached_state.decision_version == 0
+        await stale.commit()
+
+        async with database.session() as newer:
+            await apply_decision(
+                newer, "a", DecisionCommand("other", 0, 0, 1, "dismiss", DAY)
+            )
+            await newer.commit()
+
+        with pytest.raises(Conflict, match="owner subscription version"):
+            await apply_decision(stale, "a", _command("dismiss"))
+        await stale.commit()
+
+    async with database.session() as session:
+        state = await session.get(State, ("a", "state"))
+        stream = await session.get(Stream, ("a", "stream"))
+        other = await session.get(Stream, ("a", "other"))
+        other_owner = await session.get(State, ("b", "state"))
+        assert state.decision_version == 1 and await _count(session, "a") == 1
+        assert stream.version == 0 and stream.expected_cents == 1200
+        assert other.version == 1
+        assert other_owner.decision_version == 0
+
+
 async def test_edit_pending_reconfirm_and_safe_null_clears(database) -> None:
     from app.subscriptions.decision_store import apply_decision, latest_settings
 

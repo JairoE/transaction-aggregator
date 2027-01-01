@@ -95,7 +95,9 @@ async def _locked_state(session: AsyncSession, owner_id: str) -> State:
     )
     if identifier is None:
         raise NotFound("owner subscription state unavailable")
-    state = await session.get(State, (owner_id, identifier))
+    # A caller may keep an AsyncSession after commit (expire_on_commit=False).
+    # The writer lock does not refresh an object already in its identity map.
+    state = await session.get(State, (owner_id, identifier), populate_existing=True)
     assert state is not None
     return state
 
@@ -214,7 +216,11 @@ async def apply_decision(
         raise Conflict("owner subscription version changed")
     if state.processed_date is None or command.effective_date > state.processed_date:
         raise Conflict("owner subscription view is not current for decision date")
-    stream = await session.get(Stream, (owner_id, command.stream_id))
+    # Read the committed row after the owner lock, even if this session cached
+    # an older Stream before a worker reconciled it.
+    stream = await session.get(
+        Stream, (owner_id, command.stream_id), populate_existing=True
+    )
     if stream is None:
         raise NotFound("stream unavailable")
     if stream.version != command.version or stream.status == "merged":
