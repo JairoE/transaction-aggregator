@@ -13,13 +13,22 @@ from datetime import date
 from sqlalchemy import or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.models import BankConnection, CardAccount
 from app.reporting.domain import Evidence, Frequency, Money
 from app.reporting.money import is_supported_currency
 
-from .decisions import DecisionCommand, DecisionSettings, next_settings
+from .decisions import UNSET, DecisionCommand, DecisionSettings, next_settings
 from .detection import ALGORITHM_VERSION, DetectionConfig, Prediction, detect
 from .grouping import group
-from .models import Decision, Membership, State, Stream
+from .models import (
+    Assignment,
+    CurrencyApproval,
+    Decision,
+    Membership,
+    Source,
+    State,
+    Stream,
+)
 from .store import load_evidence
 
 
@@ -192,13 +201,234 @@ def _record(owner_id: str, action: str, settings: DecisionSettings) -> Decision:
     )
 
 
+def _currency_review_ids(command: DecisionCommand) -> tuple[str, ...]:
+    """Validate the review shape before taking the owner writer lock."""
+    identifiers = command.evidence_version_ids
+    if (
+        command.currency != "USD"
+        or type(identifiers) is not tuple
+        or not identifiers
+        or len(identifiers) > 256
+        or any(
+            type(identifier) is not str or not identifier for identifier in identifiers
+        )
+        or len(set(identifiers)) != len(identifiers)
+        or command.name is not UNSET
+        or command.frequency is not UNSET
+        or command.expected is not UNSET
+        or command.related_id is not None
+        or command.related_version is not None
+        or command.canonical_ids
+        or command.parts
+    ):
+        raise ValueError("invalid legacy currency review")
+    return identifiers
+
+
+async def _review_currency(
+    session: AsyncSession,
+    owner_id: str,
+    command: DecisionCommand,
+    state: State,
+    stream: Stream,
+    identifiers: tuple[str, ...],
+) -> tuple[StreamVersion, ...]:
+    """Approve only current legacy versions already owned by this stream."""
+    current = await latest_settings(session, owner_id, stream.id)
+    if (current.expected is not None and current.expected.currency != "USD") or (
+        current.confirmed_currency is not None and current.confirmed_currency != "USD"
+    ):
+        raise ValueError("legacy currency review conflicts with owner choice")
+    visible = await load_evidence(
+        session,
+        owner_id,
+        state.generation,
+        decision_version=state.decision_version,
+    )
+    by_version = {row.version_id: row for row in visible}
+    if len(by_version) != len(visible) or any(
+        identifier not in by_version for identifier in identifiers
+    ):
+        raise ValueError("legacy evidence version unavailable")
+    selected = tuple(by_version[identifier] for identifier in identifiers)
+    if any(
+        row.currency_source != "legacy_unknown"
+        or row.currency not in (None, "USD")
+        or row.posted_date > command.effective_date
+        or row.valid_to is not None
+        for row in selected
+    ):
+        raise ValueError("legacy evidence version is not reviewable")
+    selected_sources = {row.source_id for row in selected}
+    if len(selected_sources) != len(selected):
+        raise ValueError("one source has multiple selected versions")
+    members = (
+        await session.scalars(
+            select(Membership)
+            .where(
+                Membership.owner_id == owner_id,
+                Membership.source_id.in_(selected_sources),
+                Membership.valid_from <= state.generation,
+                or_(
+                    Membership.valid_to.is_(None),
+                    state.generation < Membership.valid_to,
+                ),
+            )
+            .execution_options(populate_existing=True)
+        )
+    ).all()
+    if (
+        len(members) != len(selected_sources)
+        or {member.source_id for member in members} != selected_sources
+        or any(
+            member.stream_id != stream.id or member.valid_to is not None
+            for member in members
+        )
+    ):
+        raise ValueError("legacy evidence is not a current stream member")
+    stream_members = (
+        await session.scalars(
+            select(Membership)
+            .where(
+                Membership.owner_id == owner_id,
+                Membership.stream_id == stream.id,
+                Membership.valid_from <= state.generation,
+                Membership.valid_to.is_(None),
+            )
+            .execution_options(populate_existing=True)
+        )
+    ).all()
+    visible_by_source = {row.source_id: row for row in visible}
+    if any(
+        member.source_id not in visible_by_source
+        or (
+            visible_by_source[member.source_id].currency_source
+            in {"explicit", "owner_confirmed"}
+            and visible_by_source[member.source_id].currency != "USD"
+        )
+        or (
+            visible_by_source[member.source_id].currency_source == "legacy_unknown"
+            and visible_by_source[member.source_id].currency not in (None, "USD")
+        )
+        for member in stream_members
+    ):
+        raise ValueError("legacy stream has unavailable or conflicting evidence")
+    sources = (
+        await session.scalars(
+            select(Source)
+            .where(Source.owner_id == owner_id, Source.id.in_(selected_sources))
+            .execution_options(populate_existing=True)
+        )
+    ).all()
+    by_source = {source.id: source for source in sources}
+    if len(by_source) != len(selected_sources) or any(
+        by_source[row.source_id].connection_id != row.connection_id
+        or by_source[row.source_id].card_id != row.card_id
+        for row in selected
+    ):
+        raise ValueError("legacy source provenance changed")
+    # load_evidence already enforces active bank and matching card, but read
+    # the current bank facts after the lock to reject cached/disconnected rows.
+    connection_ids = {row.connection_id for row in selected}
+    banks = (
+        await session.scalars(
+            select(BankConnection)
+            .where(
+                BankConnection.owner_id == owner_id,
+                BankConnection.id.in_(connection_ids),
+            )
+            .execution_options(populate_existing=True)
+        )
+    ).all()
+    cards = (
+        await session.scalars(
+            select(CardAccount)
+            .where(CardAccount.id.in_({row.card_id for row in selected}))
+            .execution_options(populate_existing=True)
+        )
+    ).all()
+    bank_by_id = {bank.id: bank for bank in banks}
+    card_by_id = {card.id: card for card in cards}
+    if any(
+        row.connection_id not in bank_by_id
+        or bank_by_id[row.connection_id].lifecycle_status != "active"
+        or row.card_id not in card_by_id
+        or card_by_id[row.card_id].connection_id != row.connection_id
+        for row in selected
+    ):
+        raise ValueError("legacy bank provenance unavailable")
+    assignments = (
+        await session.scalars(
+            select(Assignment)
+            .where(
+                Assignment.owner_id == owner_id,
+                Assignment.source_id.in_(selected_sources),
+                Assignment.decision_version <= state.decision_version,
+            )
+            .order_by(Assignment.decision_version, Assignment.id)
+            .execution_options(populate_existing=True)
+        )
+    ).all()
+    latest = {assignment.source_id: assignment for assignment in assignments}
+    if any(
+        source_id in latest
+        and (
+            latest[source_id].action == "exclude"
+            or (
+                latest[source_id].action == "pin"
+                and latest[source_id].stream_id != stream.id
+            )
+        )
+        for source_id in selected_sources
+    ):
+        raise ValueError("legacy evidence assignment conflicts with review")
+    settings = next_settings(current, command, None)
+    async with session.begin_nested():
+        session.add(_record(owner_id, command.action, settings))
+        await session.flush()
+        session.add_all(
+            CurrencyApproval(
+                owner_id=owner_id,
+                evidence_id=identifier,
+                decision_version=settings.version,
+                currency="USD",
+            )
+            for identifier in identifiers
+        )
+        state.decision_version = settings.version
+        stream.version += 1
+        stream.next_date = None
+        stream.expected_cents = None
+        stream.expected_currency = None
+        await session.flush()
+    return (
+        StreamVersion(
+            stream.id,
+            stream.version,
+            stream.status,
+            stream.prediction_key,
+            state.decision_version,
+        ),
+    )
+
+
 async def apply_decision(
     session: AsyncSession, owner_id: str, command: DecisionCommand
 ) -> tuple[StreamVersion, ...]:
     """Append one full setting and invalidate its forward projection; caller commits."""
-    if command.action not in {"confirm", "dismiss", "restore", "cancel", "edit"}:
+    if command.action not in {
+        "confirm",
+        "dismiss",
+        "restore",
+        "cancel",
+        "edit",
+        "confirm_currency",
+    }:
         raise ValueError("decision action requires its own guarded writer")
-    if (
+    review_ids = (
+        _currency_review_ids(command) if command.action == "confirm_currency" else None
+    )
+    if review_ids is None and (
         command.related_id is not None
         or command.related_version is not None
         or command.canonical_ids
@@ -225,6 +455,10 @@ async def apply_decision(
         raise NotFound("stream unavailable")
     if stream.version != command.version or stream.status == "merged":
         raise Conflict("stream version changed")
+    if review_ids is not None:
+        return await _review_currency(
+            session, owner_id, command, state, stream, review_ids
+        )
     current = await latest_settings(session, owner_id, stream.id)
     prediction = await _verified_prediction(
         session, owner_id, state, stream, command.effective_date

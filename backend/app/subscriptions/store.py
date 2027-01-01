@@ -104,6 +104,11 @@ async def load_evidence(
     )
     if decision_version is not None:
         approval = and_(approval, CurrencyApproval.decision_version <= decision_version)
+    reviewed_legacy = and_(
+        CurrencyApproval.id.is_not(None),
+        evidence.currency_source == "legacy_unknown",
+        or_(evidence.currency.is_(None), evidence.currency == "USD"),
+    )
     rows = await session.execute(
         select(
             evidence.source_id.label("id"),
@@ -111,9 +116,12 @@ async def load_evidence(
             evidence.institution_id,
             evidence.posted_date,
             evidence.amount_cents,
-            evidence.currency,
             case(
-                (CurrencyApproval.id.is_not(None), "owner_confirmed"),
+                (reviewed_legacy, CurrencyApproval.currency),
+                else_=evidence.currency,
+            ).label("currency"),
+            case(
+                (reviewed_legacy, "owner_confirmed"),
                 else_=evidence.currency_source,
             ).label("currency_source"),
             evidence.merchant_id,
