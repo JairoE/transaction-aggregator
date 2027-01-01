@@ -25,8 +25,8 @@ from app.reporting.domain import (
 from .cadence import best_fit, slot_at
 from .confidence import assess
 from .decisions import DecisionSettings
-from .detection import ALGORITHM_VERSION, Prediction
-from .grouping import Candidate
+from .detection import ALGORITHM_VERSION, DetectionConfig, Prediction, detect
+from .grouping import Candidate, group
 from .lifecycle import LifecycleEvidence, lifecycle
 from .lineage import MerchantKey, Prior, match_streams
 from .merchant import identify
@@ -519,6 +519,29 @@ def _evidence(row: EvidenceRow) -> Evidence:
     )
 
 
+def _prior_detected_expected(
+    rows: Sequence[EvidenceRow], as_of: date, config_version: str
+) -> dict[frozenset[str], Money | None]:
+    """Rebuild prior detector prices from posted versions, never manual overlays.
+
+    A prior group must match the stream's full source set to prove its price.
+    Partial or ambiguous historical groups have no safe price for identity
+    matching; retained source overlap can still preserve the stream ID.
+    """
+    visible = tuple(_evidence(row) for row in rows if row.posted_date <= as_of)
+    if not visible:
+        return {}
+    predictions = detect(
+        group(visible, as_of),
+        as_of,
+        DetectionConfig(version=config_version),
+    )
+    return {
+        frozenset(prediction.evidence_ids): prediction.expected
+        for prediction in predictions
+    }
+
+
 def _merchant_key(rows: Sequence[EvidenceRow]) -> MerchantKey | None:
     """Only one fully identified payee can prove a card continuation."""
     identified = [identify(_evidence(row)) for row in rows]
@@ -635,6 +658,7 @@ async def _latest_decisions(
             select(Decision)
             .where(Decision.owner_id == owner_id, Decision.effective_date <= as_of)
             .order_by(Decision.version)
+            .execution_options(populate_existing=True)
         )
     ).all()
     result = {}
@@ -651,6 +675,7 @@ async def _pins(
             select(Assignment)
             .where(Assignment.owner_id == owner_id)
             .order_by(Assignment.decision_version, Assignment.id)
+            .execution_options(populate_existing=True)
         )
     ).all()
     latest = {row.source_id: row for row in rows}
@@ -741,6 +766,9 @@ async def _locked_state(session: AsyncSession, owner_id: str) -> State:
         raise NotFound("owner subscription state unavailable")
     state = await session.get(State, (owner_id, identifier))
     assert state is not None
+    # expire_on_commit=False keeps earlier request objects in the identity
+    # map. The no-op UPDATE locks the writer, but does not refresh that cache.
+    await session.refresh(state)
     return state
 
 
@@ -779,6 +807,8 @@ async def reconcile(
     state = await _locked_state(session, owner_id)
     if state.generation != generation:
         raise Conflict("evidence generation changed")
+    if state.processed_date is not None and as_of < state.processed_date:
+        raise Conflict("processed date advanced")
     versions = {(p.algorithm_version, p.config_version) for p in predictions}
     if len(versions) > 1:
         raise ValueError("mixed prediction revisions")
@@ -801,7 +831,10 @@ async def reconcile(
     streams = list(
         (
             await session.scalars(
-                select(Stream).where(Stream.owner_id == owner_id).order_by(Stream.id)
+                select(Stream)
+                .where(Stream.owner_id == owner_id)
+                .order_by(Stream.id)
+                .execution_options(populate_existing=True)
             )
         ).all()
     )
@@ -812,6 +845,7 @@ async def reconcile(
                 select(Membership)
                 .where(Membership.owner_id == owner_id)
                 .order_by(Membership.valid_from, Membership.id)
+                .execution_options(populate_existing=True)
             )
         ).all()
     )
@@ -850,9 +884,13 @@ async def reconcile(
     prior_evidence = await load_evidence(
         session, owner_id, prior_generation, decision_version=state.decision_version
     )
+    prior_day = state.processed_date or as_of
     history_by_source = {
-        row.source_id: row for row in prior_evidence if row.posted_date <= as_of
+        row.source_id: row for row in prior_evidence if row.posted_date <= prior_day
     }
+    prior_expected = _prior_detected_expected(
+        prior_evidence, prior_day, state.config_version or "1"
+    )
     priors = [
         Prior(
             stream.id,
@@ -860,7 +898,7 @@ async def reconcile(
             frozenset(prior_sources[stream.id]),
             StreamKind(stream.kind) if stream.kind else None,
             Frequency(stream.frequency) if stream.frequency else None,
-            _money(stream.expected_cents, stream.expected_currency),
+            prior_expected.get(frozenset(prior_sources[stream.id])),
             max(
                 (
                     history_by_source[source].posted_date
@@ -946,7 +984,9 @@ async def reconcile(
         row.id: row
         for row in (
             await session.scalars(
-                select(BankConnection).where(BankConnection.owner_id == owner_id)
+                select(BankConnection)
+                .where(BankConnection.owner_id == owner_id)
+                .execution_options(populate_existing=True)
             )
         ).all()
     }

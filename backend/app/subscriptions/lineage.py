@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import date, timedelta
+from datetime import date
 from typing import Mapping, Sequence
 
 from app.reporting.domain import Confidence, Frequency, Money, StreamKind
@@ -87,7 +87,7 @@ def _card_continuation(
             last_index = index
         if abs((slot - first_posted).days) <= drift:
             first_index = index
-        if slot > first_posted + timedelta(days=drift):
+        if (slot - first_posted).days > drift:
             break
     return (
         last_index is not None

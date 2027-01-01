@@ -1377,6 +1377,224 @@ async def test_repeated_reconciliation_keeps_one_identity_and_no_new_decisions(s
         await reconcile(sample, "b", 1, DAY, (p,))
 
 
+async def test_same_currency_owner_amount_edit_survives_identical_reconciliation(
+    sample,
+):
+    candidate = await seed_track(sample)
+    (first,) = await reconcile(sample, "a", 1, DAY, (candidate,))
+    sample.add(
+        Decision(
+            owner_id="a",
+            version=1,
+            stream_id=first.id,
+            action="edit",
+            effective_date=DAY,
+            expected_cents=2000,
+            expected_currency="USD",
+        )
+    )
+    state = await sample.scalar(select(State).where(State.owner_id == "a"))
+    state.decision_version = 1
+    await sample.flush()
+
+    (edited,) = await reconcile(sample, "a", 1, DAY, (candidate,))
+    stream = await sample.get(Stream, ("a", first.id))
+    assert edited.id == first.id and edited.status == "active"
+    assert stream.expected_cents == 2000
+    assert stream.expected_currency == "USD"
+    assert stream.next_date == date(2026, 4, 5)
+    edited_version = edited.version
+
+    (again,) = await reconcile(sample, "a", 1, DAY, (candidate,))
+    await sample.refresh(stream)
+    assert again == edited and again.version == edited_version
+    assert stream.expected_cents == 2000
+    assert stream.next_date == date(2026, 4, 5)
+    assert "identity_conflict" not in {item["code"] for item in stream.reasons}
+    assert await sample.scalar(select(func.count()).select_from(Stream)) == 1
+
+
+async def test_owner_amount_edit_does_not_mask_corrected_source_price_conflict(sample):
+    original = await seed_track(sample)
+    (first,) = await reconcile(sample, "a", 1, DAY, (original,))
+    sample.add(
+        Decision(
+            owner_id="a",
+            version=1,
+            stream_id=first.id,
+            action="edit",
+            effective_date=DAY,
+            expected_cents=2000,
+            expected_currency="USD",
+        )
+    )
+    state = await sample.scalar(select(State).where(State.owner_id == "a"))
+    state.decision_version = 1
+    await sample.flush()
+    await reconcile(sample, "a", 1, DAY, (original,))
+    stream = await sample.get(Stream, ("a", first.id))
+    assert stream.expected_cents == 2000
+
+    old = await sample.scalar(
+        select(EvidenceVersion).where(EvidenceVersion.source_id == "s3")
+    )
+    old.valid_to = 2
+    transaction = await sample.scalar(
+        select(Transaction).where(Transaction.plaid_transaction_id == "provider-s3")
+    )
+    transaction.amount_cents = 2100
+    state.generation = 2
+    await sample.flush()
+    sample.add(
+        EvidenceVersion(
+            owner_id="a",
+            id="corrected-price-s3",
+            source_id="s3",
+            connection_id="bank-a",
+            card_id="card-a",
+            institution_id="institution",
+            posted_date=date(2026, 3, 5),
+            amount_cents=2100,
+            currency="USD",
+            currency_source="explicit",
+            merchant_id="entity-studio",
+            merchant="Studio",
+            descriptor="Studio",
+            observed_at=OBSERVED,
+            valid_from=2,
+        )
+    )
+    await sample.flush()
+    corrected = replace(original, expected=Money("USD", 2100))
+    (after,) = await reconcile(sample, "a", 2, DAY, (corrected,))
+    assert after.id == first.id
+    assert "identity_conflict" in {row["code"] for row in stream.reasons}
+    assert stream.next_date is None and stream.expected_cents is None
+
+
+async def test_older_as_of_cannot_rewind_later_projection(sample):
+    candidate = await seed_track(sample)
+    (first,) = await reconcile(sample, "a", 1, DAY, (candidate,))
+    assert first.status == "active"
+    later = date(2026, 4, 10)
+    (advanced,) = await reconcile(sample, "a", 1, later, (candidate,))
+    assert advanced.status == "late"
+    stream = await sample.get(Stream, ("a", first.id))
+    assert stream.next_date is None
+    state = await sample.scalar(select(State).where(State.owner_id == "a"))
+    assert state.processed_date == later
+
+    with pytest.raises(Conflict, match="processed date"):
+        await reconcile(sample, "a", 1, DAY, (candidate,))
+    await sample.refresh(stream)
+    assert stream.version == advanced.version and stream.status == "late"
+    assert stream.next_date is None and state.processed_date == later
+
+    state.generation = 2
+    await sample.flush()
+    with pytest.raises(Conflict, match="processed date"):
+        await reconcile(sample, "a", 2, DAY, (candidate,))
+    assert state.processed_date == later
+    other = await sample.scalar(select(State).where(State.owner_id == "b"))
+    assert other.processed_date is None
+
+
+async def test_cached_owner_stream_and_membership_reload_after_other_session_commits(
+    sample, database
+):
+    candidate = await seed_track(sample)
+    (first,) = await reconcile(sample, "a", 1, DAY, (candidate,))
+    cached_state = await sample.scalar(select(State).where(State.owner_id == "a"))
+    cached_stream = await sample.get(Stream, ("a", first.id))
+    await sample.scalar(
+        select(Membership).where(
+            Membership.owner_id == "a", Membership.source_id == "s1"
+        )
+    )
+    await sample.commit()
+
+    async with database.session() as writer:
+        state = await writer.get(State, ("a", cached_state.id))
+        stream = await writer.get(Stream, ("a", first.id))
+        membership = await writer.scalar(
+            select(Membership).where(
+                Membership.owner_id == "a", Membership.source_id == "s1"
+            )
+        )
+        state.generation = 2
+        stream.version = 9
+        stream.next_date = None
+        membership.valid_to = 2
+        await writer.commit()
+
+    assert cached_state.generation == 1
+    assert cached_stream.version == first.version
+    with pytest.raises(Conflict, match="evidence generation"):
+        await reconcile(sample, "a", 1, DAY, (candidate,))
+    (after,) = await reconcile(sample, "a", 2, DAY, (candidate,))
+    assert after.id == first.id and after.version == 10
+    assert cached_state.generation == 2 and cached_state.processed_generation == 2
+    assert cached_stream.next_date == date(2026, 4, 5)
+    assert await sample.scalar(select(func.count()).select_from(Membership)) == 4
+    open_sources = (
+        await sample.scalars(
+            select(Membership.source_id).where(
+                Membership.owner_id == "a", Membership.valid_to.is_(None)
+            )
+        )
+    ).all()
+    assert sorted(open_sources) == ["s1", "s2", "s3"]
+
+
+async def test_cached_processed_date_cannot_rewind_after_other_session_commit(
+    sample, database
+):
+    candidate = await seed_track(sample)
+    (first,) = await reconcile(sample, "a", 1, DAY, (candidate,))
+    cached_state = await sample.scalar(select(State).where(State.owner_id == "a"))
+    await sample.commit()
+
+    later = date(2026, 4, 10)
+    async with database.session() as writer:
+        state = await writer.get(State, ("a", cached_state.id))
+        stream = await writer.get(Stream, ("a", first.id))
+        state.processed_date = later
+        stream.status = "late"
+        stream.next_date = None
+        stream.version = 7
+        await writer.commit()
+
+    assert cached_state.processed_date == DAY
+    with pytest.raises(Conflict, match="processed date"):
+        await reconcile(sample, "a", 1, DAY, (candidate,))
+    assert cached_state.processed_date == later
+    async with database.session() as reader:
+        stream = await reader.get(Stream, ("a", first.id))
+        assert stream.version == 7 and stream.status == "late"
+        assert stream.next_date is None
+
+
+async def test_cached_bank_health_cannot_restore_forecast_after_other_session_error(
+    sample, database
+):
+    candidate = await seed_track(sample)
+    (first,) = await reconcile(sample, "a", 1, DAY, (candidate,))
+    bank = await sample.get(BankConnection, "bank-a")
+    await sample.commit()
+
+    async with database.session() as writer:
+        changed = await writer.get(BankConnection, "bank-a")
+        changed.last_error_code = "ITEM_LOGIN_REQUIRED"
+        await writer.commit()
+
+    assert bank.last_error_code is None
+    (after,) = await reconcile(sample, "a", 1, DAY, (candidate,))
+    assert after.id == first.id and after.status == "unsupported"
+    assert bank.last_error_code == "ITEM_LOGIN_REQUIRED"
+    stream = await sample.get(Stream, ("a", first.id))
+    assert stream.next_date is None
+
+
 async def test_source_correction_preserves_identity_and_price_history(sample):
     original = await seed_track(sample)
     (first,) = await reconcile(sample, "a", 1, DAY, (original,))

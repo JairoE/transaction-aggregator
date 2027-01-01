@@ -317,6 +317,41 @@ def test_unique_cross_card_continuation_needs_slot_price_and_identity():
         )
 
 
+def test_annual_card_continuation_at_calendar_limit_uses_bounded_drift():
+    identity = ("merchant", "", "")
+    old = Prior(
+        "stable",
+        "old",
+        frozenset(("old-source",)),
+        StreamKind.SUBSCRIPTION,
+        Frequency.ANNUAL,
+        Money("USD", 1200),
+        date(9998, 12, 31),
+        date(9996, 12, 31),
+        "old-card",
+        identity,
+    )
+    new = replace(
+        prediction("new", ("new-source",)),
+        frequency=Frequency.ANNUAL,
+        anchor=date.max,
+        next_date=None,
+    )
+
+    def matched(day):
+        return match_streams(
+            (new,),
+            (old,),
+            first_posted={"new": day},
+            first_card={"new": "new-card"},
+            merchant_keys={"new": identity},
+        )[0]
+
+    assert matched(date.max).stream_id == "stable"
+    assert matched(date(9999, 12, 24)).stream_id == "stable"
+    assert matched(date(9999, 12, 23)).stream_id is None
+
+
 def test_real_grouping_keys_do_not_block_unique_card_continuation():
     old_rows = [
         posting(f"old{month}", date(2026, month, 5), card="card-a")
