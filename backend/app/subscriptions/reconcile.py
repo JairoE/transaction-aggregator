@@ -7,7 +7,7 @@ from datetime import date
 from typing import Sequence
 from zoneinfo import ZoneInfo
 
-from sqlalchemy import select, update
+from sqlalchemy import and_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models import BankConnection, new_id
@@ -28,6 +28,7 @@ from .decision_store import (
     Conflict as DecisionConflict,
     NotFound as DecisionNotFound,
     StreamVersion,
+    _split_prediction,
     apply_decision as _apply_decision,
     settings_from_row,
 )
@@ -1240,6 +1241,51 @@ async def _guard_corrected_merge_exclusions(
             raise Conflict("excluded source evidence changed; owner review required")
 
 
+def _partition_owner_splits(
+    predictions: Sequence[Prediction],
+    pins: dict[str, str],
+    excluded: set[str],
+    by_source: dict[str, EvidenceRow],
+    as_of: date,
+    split_families: tuple[frozenset[str], ...],
+) -> tuple[Prediction, ...]:
+    """Refit each pinned child of one raw grouped detector candidate."""
+    result = []
+    for prediction in predictions:
+        targets = {
+            pins[source_id]
+            for source_id in prediction.evidence_ids
+            if source_id in pins
+        }
+        if len(targets) < 2:
+            result.append(prediction)
+            continue
+        if (
+            not any(targets <= family for family in split_families)
+            or prediction.algorithm_version != ALGORITHM_VERSION
+            or any(source_id not in pins for source_id in prediction.evidence_ids)
+            or excluded.intersection(prediction.evidence_ids)
+            or prediction.duplicate_keys
+        ):
+            raise Conflict("split has uncertain future source or duplicate")
+        for target_id in sorted(targets):
+            rows = tuple(
+                by_source[source_id]
+                for source_id in prediction.evidence_ids
+                if pins[source_id] == target_id
+            )
+            result.append(
+                _split_prediction(
+                    f"{prediction.key}:owner-split:{target_id}",
+                    rows,
+                    as_of,
+                    prediction.algorithm_version,
+                    prediction.config_version,
+                )
+            )
+    return tuple(sorted(result, key=lambda item: item.key))
+
+
 async def _locked_state(session: AsyncSession, owner_id: str) -> State:
     # UPDATE, including a no-op, acquires SQLite's writer lock before any
     # identity or decision read. The caller still owns commit or rollback.
@@ -1435,8 +1481,33 @@ async def reconcile(
             as_of,
         )
     )
+    split_edges = (
+        await session.execute(
+            select(Lineage.parent_id, Lineage.child_id, Lineage.decision_version)
+            .join(
+                Decision,
+                and_(
+                    Decision.owner_id == Lineage.owner_id,
+                    Decision.version == Lineage.decision_version,
+                    Decision.stream_id == Lineage.parent_id,
+                    Decision.action == "split",
+                ),
+            )
+            .where(Lineage.owner_id == owner_id)
+        )
+    ).all()
+    families: dict[tuple[str, int], set[str]] = {}
+    for parent_id, child_id, decision_version in split_edges:
+        families.setdefault((parent_id, decision_version), {parent_id}).add(child_id)
     effective_predictions = _combine_owner_merges(
-        predictions,
+        _partition_owner_splits(
+            predictions,
+            pins,
+            excluded,
+            by_source,
+            as_of,
+            tuple(frozenset(ids) for ids in families.values()),
+        ),
         pins,
         excluded,
         by_source,

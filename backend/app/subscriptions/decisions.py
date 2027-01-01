@@ -32,10 +32,15 @@ _ACTIONS = frozenset(
 
 @dataclass(frozen=True, slots=True)
 class SplitPart:
+    # These are immutable EvidenceVersion IDs. Reconciliation pins their
+    # stable Source IDs only after the writer proves the current versions.
     evidence_ids: tuple[str, ...]
     retain_id: bool = False
     confirmed: bool | None = None
     dismissed: bool | None = None
+    name: str | None | _Unset = UNSET
+    frequency: Frequency | None | _Unset = UNSET
+    expected: Money | None | _Unset = UNSET
 
 
 @dataclass(frozen=True, slots=True)
