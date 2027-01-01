@@ -157,7 +157,8 @@ def test_equal_quality_monthly_anchors_are_exposed_as_a_tie():
     assert fit is not None
     assert fit.frequency is Frequency.MONTHLY
     assert fit.anchor == date(2026, 1, 5)
-    assert fit.timing_tie
+    assert fit.anchor_tie
+    assert not fit.timing_tie
 
 
 def test_posting_outside_weekly_drift_stays_unmatched():
