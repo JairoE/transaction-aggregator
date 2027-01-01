@@ -44,7 +44,9 @@ def command(action, *, decision_version=0, **options):
 
 def test_confirmation_requires_projectable_evidence_and_never_promotes_payment():
     original = DecisionSettings("stream")
-    assert next_settings(original, command("confirm"), prediction()).confirmed
+    confirmed = next_settings(original, command("confirm"), prediction())
+    assert confirmed.confirmed
+    assert confirmed.confirmed_anchor == date(2026, 1, 5)
     with pytest.raises(ValueError, match="cadence"):
         next_settings(original, command("confirm"), prediction(expected=None))
     with pytest.raises(ValueError, match="non-spend"):
@@ -257,6 +259,7 @@ def test_historical_resolution_preserves_evidence_and_excludes_conflicts():
         confirmed=True,
         confirmed_frequency=Frequency.SEMIANNUAL,
         confirmed_currency="USD",
+        confirmed_anchor=date(2026, 1, 5),
     )
     revised = resolve((p,), (changed,), (link,), DAY)[0]
     assert revised.included and revised.next_date == date(2026, 7, 5)

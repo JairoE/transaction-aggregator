@@ -1,7 +1,7 @@
 """Pure resolution keeps historical recognition separate from forecasts."""
 
 from dataclasses import replace
-from datetime import date
+from datetime import date, timedelta
 
 import pytest
 
@@ -18,6 +18,7 @@ from app.subscriptions.decisions import (
     DecisionSettings,
     next_settings,
 )
+from app.subscriptions.cadence import slot_at
 from app.subscriptions.detection import DetectionConfig, Prediction, detect
 from app.subscriptions.grouping import group
 from app.subscriptions.reconcile import Link, resolve
@@ -281,6 +282,7 @@ def test_forward_money_needs_detected_currency_and_future_date(
         confirmed=confirmed,
         confirmed_frequency=Frequency.MONTHLY if confirmed else None,
         confirmed_currency="USD" if confirmed else None,
+        confirmed_anchor=date(2026, 1, 5) if confirmed else None,
     )
     (result,) = resolve((detected,), (choice,), (link(),), as_of)
     assert result.included is should_include
@@ -382,6 +384,7 @@ def test_confirmed_alternate_cadence_can_compute_verified_future_date():
         confirmed=True,
         confirmed_frequency=Frequency.SEMIANNUAL,
         confirmed_currency="USD",
+        confirmed_anchor=date(2026, 1, 5),
     )
     (resolved,) = resolve((detected,), (confirmed,), (link(),), as_of)
     assert resolved.lifecycle is Lifecycle.ACTIVE
@@ -503,6 +506,7 @@ def test_manual_frequency_override_uses_original_anchor_for_next_slot():
         confirmed=True,
         confirmed_frequency=Frequency.SEMIANNUAL,
         confirmed_currency="USD",
+        confirmed_anchor=date(2026, 1, 5),
     )
     (resolved,) = resolve((prediction(),), (changed,), (link(),), date(2026, 3, 10))
     assert resolved.included
@@ -530,6 +534,7 @@ def test_confirmed_cadence_override_uses_chosen_deadlines(
         confirmed=True,
         confirmed_frequency=Frequency.SEMIANNUAL,
         confirmed_currency="USD",
+        confirmed_anchor=date(2026, 1, 5),
     )
     (resolved,) = resolve(
         (prediction(),), (changed,), (link(covered_through=as_of),), as_of
@@ -680,6 +685,225 @@ def test_hydrated_confirmation_without_currency_proof_cannot_project():
         )
         in resolved.reasons
     )
+
+
+def test_prior_confirmation_cannot_follow_conflicting_corrected_anchor():
+    as_of = date(2026, 2, 20)
+    before = (
+        posting("a", date(2026, 1, 5), category="Utilities"),
+        posting("b", date(2026, 2, 5), category="Utilities"),
+    )
+    after = (
+        posting("a", date(2026, 1, 16), category="Utilities"),
+        posting("b", date(2026, 2, 16), category="Utilities"),
+    )
+    (old,) = detect(group(before, as_of), as_of, DetectionConfig())
+    (corrected,) = detect(group(after, as_of), as_of, DetectionConfig())
+    assert old.key == corrected.key
+    assert old.kind is corrected.kind is StreamKind.BILL
+    assert old.confidence is corrected.confidence is Confidence.PROBABLE
+    assert old.frequency is corrected.frequency is Frequency.MONTHLY
+    assert old.expected == corrected.expected == Money("USD", 1200)
+    assert old.anchor == date(2026, 1, 5)
+    assert corrected.anchor == date(2026, 1, 16)
+
+    confirmed = next_settings(
+        DecisionSettings("stable"),
+        DecisionCommand("stable", 0, 0, 1, "confirm", as_of),
+        old,
+    )
+    stream = Link(
+        "stable", corrected.key, corrected.evidence_ids, date(2026, 2, 16), as_of
+    )
+    (drifted,) = resolve((corrected,), (confirmed,), (stream,), as_of)
+    assert drifted.lifecycle is Lifecycle.ACTIVE
+    assert drifted.historically_recognized
+    assert not drifted.included and drifted.next_date is None
+    assert drifted.expected is None
+    assert (
+        Reason(
+            "anchor_conflict",
+            (
+                ("confirmed_anchor", date(2026, 1, 5)),
+                ("detected_anchor", date(2026, 1, 16)),
+            ),
+        )
+        in drifted.reasons
+    )
+
+    fresh = next_settings(
+        confirmed,
+        DecisionCommand("stable", 0, confirmed.version, 1, "confirm", as_of),
+        corrected,
+    )
+    (accepted,) = resolve((corrected,), (fresh,), (stream,), as_of)
+    assert fresh.confirmed_anchor == corrected.anchor
+    assert accepted.historically_recognized and accepted.included
+    assert accepted.next_date == date(2026, 3, 16)
+
+
+def test_direct_confirmation_without_anchor_proof_keeps_history_only():
+    choice = DecisionSettings(
+        "stable",
+        1,
+        date(2026, 3, 10),
+        confirmed=True,
+        confirmed_frequency=Frequency.MONTHLY,
+        confirmed_currency="USD",
+    )
+    bill = prediction(confidence=Confidence.PROBABLE, kind=StreamKind.BILL)
+    (resolved,) = resolve((bill,), (choice,), (link(),), date(2026, 3, 10))
+    assert resolved.historically_recognized
+    assert not resolved.included and resolved.next_date is None
+    assert resolved.expected is None
+    assert (
+        Reason(
+            "anchor_conflict",
+            (("confirmed_anchor", None), ("detected_anchor", date(2026, 1, 5))),
+        )
+        in resolved.reasons
+    )
+
+
+@pytest.mark.parametrize("frequency", tuple(Frequency))
+def test_confirmed_anchor_accepts_same_phase_after_first_source_moves(frequency):
+    old_anchor = date(2026, 1, 5)
+    new_anchor = slot_at(old_anchor, frequency, 1)
+    old = replace(
+        prediction(confidence=Confidence.PROBABLE, kind=StreamKind.BILL),
+        frequency=frequency,
+        anchor=old_anchor,
+        next_date=new_anchor,
+    )
+    confirmed = next_settings(
+        DecisionSettings("stable"),
+        DecisionCommand("stable", 0, 0, 1, "confirm", date(2026, 1, 6)),
+        old,
+    )
+    next_date = slot_at(new_anchor, frequency, 1)
+    moved = replace(old, anchor=new_anchor, next_date=next_date)
+    as_of = new_anchor + timedelta(days=1)
+    stream = Link("stable", moved.key, moved.evidence_ids, new_anchor, as_of)
+    (resolved,) = resolve((moved,), (confirmed,), (stream,), as_of)
+    assert resolved.historically_recognized and resolved.included
+    assert resolved.next_date == next_date
+
+
+@pytest.mark.parametrize("frequency", tuple(Frequency))
+def test_confirmed_anchor_accepts_small_in_slot_correction(frequency):
+    old_anchor = date(2026, 1, 5)
+    moved_anchor = date(2026, 1, 6)
+    old = replace(
+        prediction(confidence=Confidence.PROBABLE, kind=StreamKind.BILL),
+        frequency=frequency,
+        anchor=old_anchor,
+        next_date=slot_at(old_anchor, frequency, 1),
+    )
+    confirmed = next_settings(
+        DecisionSettings("stable"),
+        DecisionCommand("stable", 0, 0, 1, "confirm", date(2026, 1, 5)),
+        old,
+    )
+    moved = replace(
+        old, anchor=moved_anchor, next_date=slot_at(moved_anchor, frequency, 1)
+    )
+    as_of = date(2026, 1, 7)
+    stream = Link("stable", moved.key, moved.evidence_ids, moved_anchor, as_of)
+    (resolved,) = resolve((moved,), (confirmed,), (stream,), as_of)
+    assert resolved.historically_recognized and resolved.included
+    assert resolved.next_date == moved.next_date
+
+
+def test_confirmed_month_end_anchor_accepts_clamped_next_month():
+    old = replace(
+        prediction(confidence=Confidence.PROBABLE, kind=StreamKind.BILL),
+        anchor=date(2026, 1, 31),
+        next_date=date(2026, 2, 28),
+    )
+    confirmed = next_settings(
+        DecisionSettings("stable"),
+        DecisionCommand("stable", 0, 0, 1, "confirm", date(2026, 2, 1)),
+        old,
+    )
+    moved = replace(old, anchor=date(2026, 2, 28), next_date=date(2026, 3, 28))
+    as_of = date(2026, 3, 1)
+    stream = Link("stable", moved.key, moved.evidence_ids, date(2026, 2, 28), as_of)
+    (resolved,) = resolve((moved,), (confirmed,), (stream,), as_of)
+    assert resolved.historically_recognized and resolved.included
+    assert resolved.next_date == date(2026, 3, 28)
+
+
+@pytest.mark.parametrize(
+    ("corrected_anchor", "included"),
+    (
+        (date(2026, 1, 9), True),
+        (date(2026, 1, 10), False),
+    ),
+)
+def test_confirmed_monthly_phase_uses_four_day_drift(corrected_anchor, included):
+    bill = prediction(confidence=Confidence.PROBABLE, kind=StreamKind.BILL)
+    confirmed = next_settings(
+        DecisionSettings("stable"),
+        DecisionCommand("stable", 0, 0, 1, "confirm", date(2026, 1, 5)),
+        bill,
+    )
+    corrected = replace(
+        bill,
+        anchor=corrected_anchor,
+        next_date=slot_at(corrected_anchor, Frequency.MONTHLY, 1),
+    )
+    as_of = date(2026, 1, 11)
+    stream = Link(
+        "stable", corrected.key, corrected.evidence_ids, corrected_anchor, as_of
+    )
+    (resolved,) = resolve((corrected,), (confirmed,), (stream,), as_of)
+    assert resolved.historically_recognized
+    assert resolved.included is included
+    assert resolved.next_date == (corrected.next_date if included else None)
+
+
+def test_confirmed_phase_accepts_earlier_restored_first_source():
+    bill = replace(
+        prediction(confidence=Confidence.PROBABLE, kind=StreamKind.BILL),
+        anchor=date(2026, 3, 5),
+    )
+    confirmed = next_settings(
+        DecisionSettings("stable"),
+        DecisionCommand("stable", 0, 0, 1, "confirm", date(2026, 3, 6)),
+        bill,
+    )
+    restored = replace(bill, anchor=date(2026, 1, 5))
+    (resolved,) = resolve((restored,), (confirmed,), (link(),), date(2026, 3, 10))
+    assert resolved.historically_recognized and resolved.included
+    assert resolved.next_date == date(2026, 4, 5)
+
+
+def test_supported_price_correction_keeps_confirmed_anchor_authorization():
+    as_of = date(2026, 2, 20)
+    before = (
+        posting("a", date(2026, 1, 5), category="Utilities"),
+        posting("b", date(2026, 2, 5), category="Utilities"),
+    )
+    after = tuple(replace(row, amount_cents=1500) for row in before)
+    (bill,) = detect(group(before, as_of), as_of, DetectionConfig())
+    (newer_price,) = detect(group(after, as_of), as_of, DetectionConfig())
+    assert bill.key == newer_price.key
+    assert bill.confidence is newer_price.confidence is Confidence.PROBABLE
+    assert bill.anchor == newer_price.anchor == date(2026, 1, 5)
+    assert bill.expected == Money("USD", 1200)
+    assert newer_price.expected == Money("USD", 1500)
+    confirmed = next_settings(
+        DecisionSettings("stable"),
+        DecisionCommand("stable", 0, 0, 1, "confirm", as_of),
+        bill,
+    )
+    stream = Link(
+        "stable", newer_price.key, newer_price.evidence_ids, date(2026, 2, 5), as_of
+    )
+    (resolved,) = resolve((newer_price,), (confirmed,), (stream,), as_of)
+    assert resolved.historically_recognized and resolved.included
+    assert resolved.expected == Money("USD", 1500)
+    assert resolved.next_date == date(2026, 3, 5)
 
 
 def test_prior_confirmation_does_not_follow_corrected_prediction_to_new_cadence():

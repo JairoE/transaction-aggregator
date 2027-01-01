@@ -136,6 +136,33 @@ def _needs_cadence_confirmation(
     return choice.frequency is not None and choice.frequency != prediction.frequency
 
 
+def _anchor_conflict(
+    choice: DecisionSettings | None,
+    prediction: Prediction | None,
+    frequency: Frequency | None,
+) -> bool:
+    """Detect a corrected billing phase outside the confirmed slot drift."""
+    if (
+        choice is None
+        or not choice.confirmed
+        or prediction is None
+        or frequency is None
+        or choice.confirmed_frequency != frequency
+    ):
+        return False
+    old = choice.confirmed_anchor
+    new = prediction.anchor
+    if type(old) is not date or type(new) is not date:
+        return True
+    # The first selected observation can move forward or backward by whole
+    # slots after a correction. Compare the phase in either direction instead
+    # of comparing raw anchor dates.
+    return not (
+        _aligned_last_posting(old, frequency, new)
+        or _aligned_last_posting(new, frequency, old)
+    )
+
+
 def resolve(
     predictions: Sequence[Prediction],
     decisions: Sequence[DecisionSettings],
@@ -247,12 +274,19 @@ def resolve(
             and confirmed_currency != detected_currency
         )
         currency_conflict = override_conflict or confirmation_conflict
+        anchor_conflict = _anchor_conflict(choice, prediction, frequency)
         # Prediction.expected is the pure contract's only validated evidence
         # currency. An owner's amount alone cannot fill that missing proof.
         currency_unverified = bool(prediction and prediction.expected is None)
-        expected = None if currency_conflict or currency_unverified else chosen_expected
+        expected = (
+            None
+            if currency_conflict or currency_unverified or anchor_conflict
+            else chosen_expected
+        )
         historical_expected = (
-            prediction.expected if currency_conflict and prediction else expected
+            prediction.expected
+            if (currency_conflict or anchor_conflict) and prediction
+            else expected
         )
         if currency_unverified:
             historical_expected = chosen_expected
@@ -266,6 +300,17 @@ def resolve(
             reasons += (Reason("currency_conflict", tuple(currency_facts)),)
         if currency_unverified:
             reasons += (Reason("currency_unverified"),)
+        if anchor_conflict:
+            assert choice is not None and prediction is not None
+            reasons += (
+                Reason(
+                    "anchor_conflict",
+                    (
+                        ("confirmed_anchor", choice.confirmed_anchor),
+                        ("detected_anchor", prediction.anchor),
+                    ),
+                ),
+            )
         eligible_kind = bool(
             prediction
             and (
@@ -322,6 +367,7 @@ def resolve(
             and expected is not None
             and not currency_conflict
             and not currency_unverified
+            and not anchor_conflict
             and not _needs_cadence_confirmation(choice, prediction, frequency)
         )
         next_date = future_date if included else None

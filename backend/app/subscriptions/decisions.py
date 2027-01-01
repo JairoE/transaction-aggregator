@@ -101,6 +101,7 @@ class DecisionSettings:
     # the cadence that was projectable at that time.
     confirmed_frequency: Frequency | None = None
     confirmed_currency: str | None = None
+    confirmed_anchor: date | None = None
 
 
 def next_settings(
@@ -137,6 +138,7 @@ def next_settings(
             cadence_confirmation_pending=False,
             confirmed_frequency=frequency,
             confirmed_currency=expected.currency,
+            confirmed_anchor=anchor,
         )
     elif command.action == "dismiss":
         result = replace(current, dismissed=True)
