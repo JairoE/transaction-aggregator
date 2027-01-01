@@ -13,6 +13,9 @@ from .cadence import slot_at
 from .grouping import compatible_price
 
 
+type MerchantKey = tuple[str | None, str, str]
+
+
 @dataclass(frozen=True, slots=True)
 class Prior:
     stream_id: str
@@ -24,6 +27,7 @@ class Prior:
     last_posted: date | None = None
     anchor: date | None = None
     card_id: str | None = None
+    merchant_key: MerchantKey | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -44,7 +48,11 @@ def _compatible(prediction: Prediction, prior: Prior) -> bool:
 
 
 def _card_continuation(
-    prediction: Prediction, prior: Prior, first_posted: date | None, card_id: str | None
+    prediction: Prediction,
+    prior: Prior,
+    first_posted: date | None,
+    card_id: str | None,
+    merchant_key: MerchantKey | None,
 ) -> bool:
     if (
         first_posted is None
@@ -55,7 +63,9 @@ def _card_continuation(
         or prior.anchor is None
         or prior.frequency is None
         or first_posted <= prior.last_posted
-        or prediction.key != prior.prediction_key
+        or merchant_key is None
+        or prior.merchant_key is None
+        or merchant_key != prior.merchant_key
         or not _compatible(prediction, prior)
     ):
         return False
@@ -86,6 +96,29 @@ def _card_continuation(
     )
 
 
+def _contradictory(
+    prediction: Prediction, prior: Prior, merchant_key: MerchantKey | None
+) -> bool:
+    """Keep a proven ID while requiring review of changed identity or money."""
+    if (
+        prior.frequency is not None
+        and prediction.frequency is not None
+        and prior.frequency != prediction.frequency
+    ):
+        return True
+    if prior.expected is not None and prediction.expected is not None:
+        if (
+            prior.expected.currency != prediction.expected.currency
+            or not compatible_price(prior.expected.cents, prediction.expected.cents)
+        ):
+            return True
+    return (
+        prior.merchant_key is not None
+        and merchant_key is not None
+        and prior.merchant_key != merchant_key
+    )
+
+
 def match_streams(
     predictions: Sequence[Prediction],
     priors: Sequence[Prior],
@@ -94,6 +127,7 @@ def match_streams(
     predecessors: Mapping[str, str] | None = None,
     first_posted: Mapping[str, date] | None = None,
     first_card: Mapping[str, str] | None = None,
+    merchant_keys: Mapping[str, MerchantKey] | None = None,
 ) -> tuple[Match, ...]:
     """Reuse only a mutually unique source or explicit replacement match.
 
@@ -104,62 +138,64 @@ def match_streams(
     predecessors = predecessors or {}
     first_posted = first_posted or {}
     first_card = first_card or {}
+    merchant_keys = merchant_keys or {}
     prior_by_id = {item.stream_id: item for item in priors}
     if len(prior_by_id) != len(priors):
         raise ValueError("duplicate prior stream")
     if len({item.key for item in predictions}) != len(predictions):
         raise ValueError("duplicate prediction key")
+    source_claims: dict[str, set[str]] = {}
+    for prior in priors:
+        for evidence_id in prior.evidence_ids:
+            source_claims.setdefault(evidence_id, set()).add(prior.stream_id)
     candidates: dict[str, set[str]] = {}
+    contradictions: dict[str, bool] = {}
     for prediction in predictions:
-        chosen = {
-            pins[evidence_id]
-            for evidence_id in prediction.evidence_ids
-            if evidence_id in pins and pins[evidence_id] in prior_by_id
-        }
-        if chosen:
-            candidates[prediction.key] = chosen
-            continue
-        ids = set(prediction.evidence_ids)
-        overlaps = {prior.stream_id for prior in priors if prior.evidence_ids & ids}
-        if overlaps:
-            candidates[prediction.key] = overlaps
-            continue
-        # Provider IDs may change on an explicit pending replacement. This
-        # path still requires compatible classification and a unique parent.
-        replacements = {
-            prior.stream_id
-            for prior in priors
-            if _compatible(prediction, prior)
-            and prior.evidence_ids
-            & {predecessors[eid] for eid in ids if eid in predecessors}
-        }
-        candidates[prediction.key] = replacements or {
-            prior.stream_id
-            for prior in priors
-            if _card_continuation(
-                prediction,
-                prior,
-                first_posted.get(prediction.key),
-                first_card.get(prediction.key),
-            )
-        }
+        direct: set[str] = set()
+        for evidence_id in prediction.evidence_ids:
+            pin = pins.get(evidence_id)
+            if pin in prior_by_id:
+                direct.add(pin)
+                continue
+            direct.update(source_claims.get(evidence_id, ()))
+            predecessor = predecessors.get(evidence_id)
+            if predecessor is not None:
+                direct.update(source_claims.get(predecessor, ()))
+        if direct:
+            candidates[prediction.key] = direct
+            if len(direct) == 1:
+                prior = prior_by_id[next(iter(direct))]
+                contradictions[prediction.key] = _contradictory(
+                    prediction, prior, merchant_keys.get(prediction.key)
+                )
+        else:
+            candidates[prediction.key] = {
+                prior.stream_id
+                for prior in priors
+                if _card_continuation(
+                    prediction,
+                    prior,
+                    first_posted.get(prediction.key),
+                    first_card.get(prediction.key),
+                    merchant_keys.get(prediction.key),
+                )
+            }
     claimant_count: dict[str, int] = {}
     for ids in candidates.values():
         for stream_id in ids:
             claimant_count[stream_id] = claimant_count.get(stream_id, 0) + 1
-    return tuple(
-        Match(
-            prediction.key,
-            next(iter(ids))
-            if len(ids) == 1 and claimant_count[next(iter(ids))] == 1
-            else None,
+    matches = []
+    for prediction in sorted(predictions, key=lambda item: item.key):
+        ids = candidates[prediction.key]
+        unique = len(ids) == 1 and claimant_count[next(iter(ids))] == 1
+        stream_id = next(iter(ids)) if unique else None
+        conflicts = (
             tuple(sorted(ids))
-            if len(ids) > 1 or any(claimant_count[id] > 1 for id in ids)
-            else (),
+            if ids and (not unique or contradictions.get(prediction.key, False))
+            else ()
         )
-        for prediction in sorted(predictions, key=lambda item: item.key)
-        for ids in (candidates[prediction.key],)
-    )
+        matches.append(Match(prediction.key, stream_id, conflicts))
+    return tuple(matches)
 
 
 def validate_lineage(

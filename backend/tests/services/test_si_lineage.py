@@ -1,12 +1,16 @@
 """Identity follows owner evidence, not a normalized name hash."""
 
+from dataclasses import replace
 from datetime import date
 
 import pytest
 
 from app.reporting.domain import Confidence, Frequency, Money, StreamKind
-from app.subscriptions.detection import Prediction
+from app.subscriptions.detection import DetectionConfig, Prediction, detect
+from app.subscriptions.grouping import group
 from app.subscriptions.lineage import Prior, match_streams, validate_lineage
+from app.subscriptions.merchant import identify
+from tests.services.test_si_cadence import posting
 
 
 def prediction(key, ids, *, kind=StreamKind.SUBSCRIPTION):
@@ -74,6 +78,48 @@ def test_explicit_predecessor_can_bridge_changed_provider_id_but_key_cannot():
     )
 
 
+def test_proven_replacement_keeps_identity_and_flags_corrected_money():
+    old = prior("stable", ("removed",))
+    candidate = prediction("new", ("replacement",))
+    for expected in (Money("USD", 2000), Money("CAD", 1200)):
+        (matched,) = match_streams(
+            (replace(candidate, expected=expected),),
+            (old,),
+            predecessors={"replacement": "removed"},
+        )
+        assert matched.stream_id == "stable"
+        assert matched.conflicts == ("stable",)
+
+
+def test_retained_source_flags_currency_cadence_and_merchant_contradictions():
+    old = replace(prior("stable", ("same-source",)), merchant_key=("entity-a", "", ""))
+    candidate = prediction("new", ("same-source",))
+    variants = (
+        replace(candidate, expected=Money("CAD", 1200)),
+        replace(candidate, frequency=Frequency.ANNUAL),
+    )
+    for changed in variants:
+        (matched,) = match_streams((changed,), (old,))
+        assert matched.stream_id == "stable"
+        assert matched.conflicts == ("stable",)
+    (merchant_changed,) = match_streams(
+        (candidate,), (old,), merchant_keys={"new": ("entity-b", "", "")}
+    )
+    assert merchant_changed.stream_id == "stable"
+    assert merchant_changed.conflicts == ("stable",)
+
+
+def test_partial_pin_does_not_hide_an_unresolved_merge():
+    combined = prediction("combined", ("a", "b"))
+    old = (prior("A", ("a",)), prior("B", ("b",)))
+    (partial,) = match_streams((combined,), old, pins={"a": "A"})
+    assert partial.stream_id is None
+    assert partial.conflicts == ("A", "B")
+    (explicit,) = match_streams((combined,), old, pins={"a": "A", "b": "A"})
+    assert explicit.stream_id == "A"
+    assert not explicit.conflicts
+
+
 def test_pins_take_precedence_and_lineage_cycles_are_rejected():
     item = match_streams(
         (prediction("x", ("a",)),),
@@ -87,6 +133,7 @@ def test_pins_take_precedence_and_lineage_cycles_are_rejected():
 
 
 def test_unique_cross_card_continuation_needs_slot_price_and_identity():
+    identity = ("merchant", "", "")
     old = Prior(
         "stable",
         "same",
@@ -97,16 +144,62 @@ def test_unique_cross_card_continuation_needs_slot_price_and_identity():
         date(2026, 3, 5),
         date(2026, 1, 5),
         "card-a",
+        identity,
     )
-    new = prediction("same", ("new",))
+    new = prediction("new-key", ("new",))
     assert (
         match_streams(
             (new,),
             (old,),
-            first_posted={"same": date(2026, 4, 5)},
-            first_card={"same": "card-b"},
+            first_posted={new.key: date(2026, 4, 5)},
+            first_card={new.key: "card-b"},
+            merchant_keys={new.key: identity},
         )[0].stream_id
         == "stable"
+    )
+    assert (
+        match_streams(
+            (new,),
+            (old,),
+            first_posted={new.key: date(2026, 4, 5)},
+            first_card={new.key: "card-b"},
+        )[0].stream_id
+        is None
+    )
+    for changed in (
+        replace(new, expected=Money("USD", 2000)),
+        replace(new, expected=Money("CAD", 1200)),
+        replace(new, frequency=Frequency.ANNUAL),
+    ):
+        assert (
+            match_streams(
+                (changed,),
+                (old,),
+                first_posted={changed.key: date(2026, 4, 5)},
+                first_card={changed.key: "card-b"},
+                merchant_keys={changed.key: identity},
+            )[0].stream_id
+            is None
+        )
+    rival = replace(old, stream_id="other", evidence_ids=frozenset(("other-old",)))
+    (ambiguous,) = match_streams(
+        (new,),
+        (old, rival),
+        first_posted={new.key: date(2026, 4, 5)},
+        first_card={new.key: "card-b"},
+        merchant_keys={new.key: identity},
+    )
+    assert ambiguous.stream_id is None
+    assert ambiguous.conflicts == ("other", "stable")
+    assert (
+        match_streams(
+            (new,),
+            (old,),
+            first_posted={new.key: date(2026, 4, 5)},
+            first_card={new.key: "card-b"},
+            merchant_keys={new.key: ("other", "", "")},
+        )[0].stream_id
+        is None
     )
     for day, card in (
         (date(2026, 3, 5), "card-b"),
@@ -115,7 +208,53 @@ def test_unique_cross_card_continuation_needs_slot_price_and_identity():
     ):
         assert (
             match_streams(
-                (new,), (old,), first_posted={"same": day}, first_card={"same": card}
+                (new,),
+                (old,),
+                first_posted={new.key: day},
+                first_card={new.key: card},
+                merchant_keys={new.key: identity},
             )[0].stream_id
             is None
         )
+
+
+def test_real_grouping_keys_do_not_block_unique_card_continuation():
+    old_rows = [
+        posting(f"old{month}", date(2026, month, 5), card="card-a")
+        for month in (1, 2, 3)
+    ]
+    new_rows = [
+        posting(f"new{month}", date(2026, month, 5), card="card-b")
+        for month in (4, 5, 6)
+    ]
+    old_prediction = detect(
+        group(old_rows, date(2026, 3, 10)), date(2026, 3, 10), DetectionConfig()
+    )[0]
+    new_prediction = detect(
+        group(new_rows, date(2026, 6, 10)), date(2026, 6, 10), DetectionConfig()
+    )[0]
+    assert old_prediction.key != new_prediction.key
+    old_merchant = identify(old_rows[0])
+    new_merchant = identify(new_rows[0])
+    assert old_merchant is not None and new_merchant is not None
+    prior_stream = Prior(
+        "stable",
+        old_prediction.key,
+        frozenset(old_prediction.evidence_ids),
+        old_prediction.kind,
+        old_prediction.frequency,
+        old_prediction.expected,
+        date(2026, 3, 5),
+        old_prediction.anchor,
+        "card-a",
+        old_merchant.key,
+    )
+    (matched,) = match_streams(
+        (new_prediction,),
+        (prior_stream,),
+        first_posted={new_prediction.key: date(2026, 4, 5)},
+        first_card={new_prediction.key: "card-b"},
+        merchant_keys={new_prediction.key: new_merchant.key},
+    )
+    assert matched.stream_id == "stable"
+    assert matched.conflicts == ()
