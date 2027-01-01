@@ -1253,7 +1253,7 @@ def _unique_future_split_target(
     """Choose a child only from one current raw merchant and cadence phase."""
     compatible = []
     for target_id, rows in pinned_rows.items():
-        if len(rows) < 2 or source.posted_date <= max(row.posted_date for row in rows):
+        if len(rows) < 2:
             continue
         old_merchant = _merchant_key(rows)
         if old_merchant is None or _merchant_key((*rows, source)) != old_merchant:
@@ -1262,6 +1262,17 @@ def _unique_future_split_target(
             "split-prior", tuple(rows), as_of, algorithm_version, config_version
         )
         if prior.expected is None or prior.frequency is None or prior.anchor is None:
+            continue
+        price_delta = abs(source.amount_cents - prior.expected.cents)
+        if (
+            source.currency != prior.expected.currency
+            or source.currency_source not in ("explicit", "owner_confirmed")
+            or source.amount_cents <= 0
+            or (price_delta > 50 and price_delta * 20 > prior.expected.cents)
+        ):
+            # One out-of-band step may be provisional, even if the detector
+            # refit has a non-null expected amount. It cannot establish a
+            # confirmed child's next price or identify a new split member.
             continue
         new_slot = _slot_index(prior.anchor, prior.frequency, source.posted_date)
         occupied = {

@@ -478,6 +478,191 @@ async def test_unique_future_source_joins_only_its_split_child(sample, database)
 
 
 @pytest.mark.asyncio
+async def test_same_price_new_card_keeps_unique_split_continuation(sample, database):
+    created = await _seed_weekly(sample)
+    async with database.session() as session:
+        await apply_decision(session, "a", _command(created))
+        await session.commit()
+    async with database.session() as session:
+        await reconcile(session, "a", 2, AS_OF, await detected(session, 2, AS_OF))
+        await session.commit()
+    async with database.session() as session:
+        session.add(
+            CardAccount(
+                id="card-b",
+                connection_id="bank-a",
+                plaid_account_id="account-b",
+                name="Another card",
+            )
+        )
+        await session.flush()
+        await add_charge(
+            session, "card-new", date(2026, 2, 16), card_id="card-b", start=3
+        )
+        state = await session.scalar(select(State).where(State.owner_id == "a"))
+        state.generation = 3
+        await session.commit()
+    cutoff = date(2026, 2, 17)
+    async with database.session() as session:
+        await reconcile(session, "a", 3, cutoff, await detected(session, 3, cutoff))
+        await session.commit()
+    async with database.session() as session:
+        membership = await session.scalar(
+            select(Membership).where(
+                Membership.owner_id == "a",
+                Membership.source_id == "card-new",
+                Membership.valid_to.is_(None),
+            )
+        )
+        retained = await session.get(Stream, ("a", created.id))
+        assert membership is not None and membership.stream_id == created.id
+        assert retained.status == "active" and retained.expected_cents == 1200
+        assert await _count(session, Assignment) == 6
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("amount", "accepted"),
+    ((1260, True), (1261, False), (12000, False)),
+)
+async def test_future_split_price_requires_stable_raw_amount(
+    sample, database, amount, accepted
+):
+    created = await _seed_weekly(sample)
+    async with database.session() as session:
+        children = await apply_decision(session, "a", _command(created))
+        await session.commit()
+    async with database.session() as session:
+        await reconcile(session, "a", 2, AS_OF, await detected(session, 2, AS_OF))
+        await session.commit()
+    async with database.session() as session:
+        await add_charge(
+            session, "price-new", date(2026, 2, 16), amount=amount, start=3
+        )
+        state = await session.scalar(select(State).where(State.owner_id == "a"))
+        state.generation = 3
+        await session.commit()
+    cutoff = date(2026, 2, 17)
+    async with database.session() as session:
+        predictions = await detected(session, 3, cutoff)
+        assert len(predictions) == 1
+        if accepted:
+            await reconcile(session, "a", 3, cutoff, predictions)
+        else:
+            with pytest.raises(Conflict, match="uncertain future source"):
+                await reconcile(session, "a", 3, cutoff, predictions)
+        await session.commit()
+    async with database.session() as session:
+        state = await session.scalar(select(State).where(State.owner_id == "a"))
+        retained = await session.get(Stream, ("a", created.id))
+        other = await session.get(Stream, ("a", children[1].id))
+        membership = await session.scalar(
+            select(Membership).where(
+                Membership.owner_id == "a",
+                Membership.source_id == "price-new",
+                Membership.valid_to.is_(None),
+            )
+        )
+        assert (state.generation, state.processed_generation) == (
+            3,
+            3 if accepted else 2,
+        )
+        assert retained.expected_cents == (amount if accepted else 1200)
+        assert retained.status == "active" and other.expected_cents == 1200
+        assert (membership.stream_id if membership else None) == (
+            created.id if accepted else None
+        )
+        assert await _count(session, Assignment) == 6
+        assert await _count(session, Decision) == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("posted", "accepted"),
+    ((date(2026, 2, 2), True), (date(2026, 1, 19), False)),
+)
+async def test_exact_vacant_interior_split_slot_backfills_one_child(
+    sample, database, posted, accepted
+):
+    cutoff = date(2026, 2, 20)
+    dates = (
+        date(2026, 1, 5),
+        date(2026, 1, 12),
+        date(2026, 1, 19),
+        date(2026, 1, 26),
+        date(2026, 2, 9),
+        date(2026, 2, 16),
+    )
+    for index, day in enumerate(dates):
+        await add_charge(sample, f"gap-{index}", day)
+    (weekly,) = await detected(sample, 1, cutoff)
+    (created,) = await reconcile(sample, "a", 1, cutoff, (weekly,))
+    await sample.commit()
+    parts = (
+        SplitPart(
+            ("version-gap-0", "version-gap-2", "version-gap-5"),
+            retain_id=True,
+            confirmed=True,
+            dismissed=False,
+        ),
+        SplitPart(
+            ("version-gap-1", "version-gap-3", "version-gap-4"),
+            confirmed=True,
+            dismissed=False,
+        ),
+    )
+    async with database.session() as session:
+        children = await apply_decision(
+            session, "a", _command(created, effective_date=cutoff, parts=parts)
+        )
+        await session.commit()
+    async with database.session() as session:
+        await reconcile(session, "a", 2, cutoff, await detected(session, 2, cutoff))
+        await session.commit()
+    async with database.session() as session:
+        await add_charge(session, "gap-backfill", posted, start=3)
+        state = await session.scalar(select(State).where(State.owner_id == "a"))
+        state.generation = 3
+        await session.commit()
+    async with database.session() as session:
+        predictions = await detected(session, 3, cutoff)
+        if accepted:
+            await reconcile(session, "a", 3, cutoff, predictions)
+        else:
+            with pytest.raises(Conflict, match="uncertain future source"):
+                await reconcile(session, "a", 3, cutoff, predictions)
+        await session.commit()
+    async with database.session() as session:
+        membership = await session.scalar(
+            select(Membership).where(
+                Membership.owner_id == "a",
+                Membership.source_id == "gap-backfill",
+                Membership.valid_to.is_(None),
+            )
+        )
+        assert (membership.stream_id if membership else None) == (
+            created.id if accepted else None
+        )
+        open_members = (
+            await session.scalars(
+                select(Membership).where(
+                    Membership.owner_id == "a", Membership.valid_to.is_(None)
+                )
+            )
+        ).all()
+        assert len(open_members) == (7 if accepted else 6)
+        assert len({row.source_id for row in open_members}) == len(open_members)
+        retained = await session.get(Stream, ("a", created.id))
+        other = await session.get(Stream, ("a", children[1].id))
+        assert retained.expected_cents == other.expected_cents == 1200
+        assert await _count(session, Assignment) == 6
+        assert await _count(session, Decision) == 2
+        if accepted:
+            await reconcile(session, "a", 3, cutoff, await detected(session, 3, cutoff))
+            await session.commit()
+
+
+@pytest.mark.asyncio
 async def test_corrected_auto_routed_source_stays_with_money_null_child(
     sample, database
 ):
