@@ -18,6 +18,7 @@ from app.subscriptions.models import (
     Decision,
     EvidenceVersion,
     Membership,
+    Source,
     State,
     Stream,
 )
@@ -87,7 +88,15 @@ async def _released_review(database, *, confirmed: bool) -> str:
     return review_id
 
 
-async def _change_released(database, merchant: str, amount: int) -> None:
+async def _change_released(
+    database,
+    merchant: str,
+    amount: int,
+    *,
+    descriptor: str | None = None,
+    evidence_overrides: dict[str, object] | None = None,
+    posted_shift_days: int = 0,
+) -> None:
     async with database.session() as session:
         for source in ("b-1", "b-2", "b-3"):
             old = await session.get(EvidenceVersion, ("owner", f"corrected-{source}"))
@@ -96,25 +105,36 @@ async def _change_released(database, merchant: str, amount: int) -> None:
             old.valid_to = 4
             tx.amount_cents = amount
             tx.name = merchant
-            session.add(
-                EvidenceVersion(
-                    owner_id="owner",
-                    id=f"again-{source}",
-                    source_id=source,
-                    valid_from=4,
-                    connection_id=old.connection_id,
-                    card_id=old.card_id,
-                    institution_id=old.institution_id,
-                    posted_date=old.posted_date,
-                    amount_cents=amount,
-                    currency=old.currency,
-                    currency_source=old.currency_source,
-                    merchant=merchant,
-                    descriptor=merchant.upper(),
-                    category=old.category,
-                    observed_at=OBSERVED + timedelta(days=1),
-                )
+            posted_date = old.posted_date + timedelta(days=posted_shift_days)
+            tx.posted_date = posted_date
+            if evidence_overrides:
+                if "card_id" in evidence_overrides:
+                    source_row = await session.get(Source, ("owner", source))
+                    assert source_row is not None
+                    source_row.card_id = evidence_overrides["card_id"]
+                    tx.card_account_id = evidence_overrides["card_id"]
+                if "currency" in evidence_overrides:
+                    tx.currency_code = evidence_overrides["currency"]
+            version = EvidenceVersion(
+                owner_id="owner",
+                id=f"again-{source}",
+                source_id=source,
+                valid_from=4,
+                connection_id=old.connection_id,
+                card_id=old.card_id,
+                institution_id=old.institution_id,
+                posted_date=posted_date,
+                amount_cents=amount,
+                currency=old.currency,
+                currency_source=old.currency_source,
+                merchant=merchant,
+                descriptor=descriptor or merchant.upper(),
+                category=old.category,
+                observed_at=OBSERVED + timedelta(days=1),
             )
+            for field, value in (evidence_overrides or {}).items():
+                setattr(version, field, value)
+            session.add(version)
         state = await session.get(State, ("owner", "state"))
         assert state is not None
         state.generation = 4

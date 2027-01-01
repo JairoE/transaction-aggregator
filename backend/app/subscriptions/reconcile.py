@@ -801,7 +801,9 @@ async def _latest_decisions(
 
 async def _pins(
     session: AsyncSession, owner_id: str
-) -> tuple[dict[str, str], set[str], dict[str, int], set[str], dict[str, str]]:
+) -> tuple[
+    dict[str, str], set[str], dict[str, int], set[str], dict[str, str], set[str]
+]:
     rows = (
         await session.scalars(
             select(Assignment)
@@ -843,6 +845,7 @@ async def _pins(
                 (choice.source_id, choice.stream_id), set()
             ).add(choice.decision_version)
     merge_excluded = {}
+    renewed_excluded = set()
     for source_id, row in latest.items():
         if row.action != "exclude":
             continue
@@ -851,6 +854,19 @@ async def _pins(
             raise Conflict("excluded source has ambiguous merge history")
         if original:
             merge_excluded[source_id] = next(iter(original))
+            if row.decision_version != merge_excluded[source_id]:
+                choice = await session.scalar(
+                    select(Decision).where(
+                        Decision.owner_id == owner_id,
+                        Decision.version == row.decision_version,
+                    )
+                )
+                if (
+                    choice is not None
+                    and choice.action == "edit"
+                    and (source_id, row.stream_id) in historical_releases
+                ):
+                    renewed_excluded.add(source_id)
         else:
             choice = await session.scalar(
                 select(Decision).where(
@@ -878,6 +894,7 @@ async def _pins(
             for source_id, row in latest.items()
             if row.action == "release"
         },
+        renewed_excluded,
     )
 
 
@@ -1215,6 +1232,7 @@ async def _guard_corrected_merge_exclusions(
     session: AsyncSession,
     owner_id: str,
     merge_excluded: dict[str, int],
+    renewed_excluded: set[str],
     raw_sources: set[str],
     current: dict[str, EvidenceRow],
 ) -> None:
@@ -1271,11 +1289,37 @@ async def _guard_corrected_merge_exclusions(
         if generation is None:
             raise Conflict("excluded source merge proof unavailable")
         rows = by_source.get(source_id, ())
+        if source_id in renewed_excluded:
+            # The correction writer closed the released review Membership and
+            # opened a survivor Membership at the exact choice generation.
+            # That version, including its descriptor, is the new audit bound.
+            renewed_members = (
+                await session.scalars(
+                    select(Membership).where(
+                        Membership.owner_id == owner_id,
+                        Membership.source_id == source_id,
+                        Membership.stream_id == edge.child_id,
+                        Membership.valid_from > generation,
+                        Membership.valid_to.is_(None),
+                    )
+                )
+            ).all()
+            if len(renewed_members) != 1:
+                raise Conflict("excluded source renewal proof unavailable")
+            generation = renewed_members[0].valid_from
+        renewed = source_id in renewed_excluded
         baseline = [
             row
             for row in rows
-            if row.valid_from < generation
-            and (row.valid_to is None or row.valid_to >= generation)
+            if (
+                row.valid_from <= generation if renewed else row.valid_from < generation
+            )
+            and (
+                row.valid_to is None
+                or (
+                    row.valid_to > generation if renewed else row.valid_to >= generation
+                )
+            )
         ]
         latest = [row for row in rows if row.id == current[source_id].version_id]
         if (
@@ -1775,9 +1819,14 @@ async def reconcile(
     history_by_source = {
         row.source_id: row for row in prior_evidence if row.posted_date <= prior_day
     }
-    pins, excluded, merge_excluded, manually_assigned, released = await _pins(
-        session, owner_id
-    )
+    (
+        pins,
+        excluded,
+        merge_excluded,
+        manually_assigned,
+        released,
+        renewed_excluded,
+    ) = await _pins(session, owner_id)
     released_baselines: dict[int, dict[str, EvidenceRow]] = {}
     # A release keeps the old Membership interval for audit. It no longer
     # claims the merge survivor's identity; a new review stream may own it.
@@ -1860,7 +1909,12 @@ async def reconcile(
         if stream.status != "merged"
     ]
     await _guard_corrected_merge_exclusions(
-        session, owner_id, merge_excluded, set(assigned_sources), by_source
+        session,
+        owner_id,
+        merge_excluded,
+        renewed_excluded,
+        set(assigned_sources),
+        by_source,
     )
     pins.update(
         await _currency_review_pins(

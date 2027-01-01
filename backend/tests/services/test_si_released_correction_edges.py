@@ -12,6 +12,7 @@ from app.subscriptions.models import (
     Decision,
     EvidenceVersion,
     Membership,
+    Source,
     State,
     Stream,
 )
@@ -428,6 +429,288 @@ async def test_singleton_release_can_restore_duplicate_among_excluded_siblings(
         review = await session.get(Stream, ("owner", review_id))
         assert survivor is not None and review is not None
         assert survivor.expected_cents == 1200 and review.expected_cents is None
+
+
+@pytest.mark.asyncio
+async def test_descriptor_only_restored_duplicate_has_exact_owner_recovery(
+    database,
+) -> None:
+    review_id = await _released_review(database, confirmed=True)
+    await _change_released(database, "Streamly", 1200, descriptor="STREAMLY PREMIUM")
+    with pytest.raises(Conflict, match="released source evidence changed"):
+        await _drain(database, 4, 3)
+    async with database.session() as session:
+        original_ids = set(
+            (
+                await session.scalars(
+                    select(Stream.id).where(Stream.owner_id == "owner")
+                )
+            ).all()
+        )
+        await apply_released_correction(
+            session, "owner", await _command(session, review_id, "keep_duplicate")
+        )
+        await session.commit()
+    await _drain(database, 4, 4)
+    async with database.session() as session:
+        state = await session.get(State, ("owner", "state"))
+        survivor = await session.get(Stream, ("owner", "left"))
+        review = await session.get(Stream, ("owner", review_id))
+        assert state is not None and survivor is not None and review is not None
+        assert (state.processed_generation, state.decision_version) == (4, 4)
+        assert survivor.expected_cents == 1200
+        assert review.expected_cents is None and review.next_date is None
+        members = (
+            await session.scalars(
+                select(Membership).where(
+                    Membership.owner_id == "owner", Membership.valid_to.is_(None)
+                )
+            )
+        ).all()
+        assert {row.source_id for row in members if row.stream_id == "left"} == {
+            "a-1",
+            "a-2",
+            "a-3",
+            "b-1",
+            "b-2",
+            "b-3",
+        }
+        assert not any(row.stream_id == review_id for row in members)
+        assert (
+            set(
+                (
+                    await session.scalars(
+                        select(Stream.id).where(Stream.owner_id == "owner")
+                    )
+                ).all()
+            )
+            == original_ids
+        )
+        choices = (
+            await session.scalars(
+                select(Assignment).where(
+                    Assignment.owner_id == "owner", Assignment.decision_version == 4
+                )
+            )
+        ).all()
+        assert len(choices) == 3 and {row.action for row in choices} == {"exclude"}
+        counts = await _counts(session)
+    await _drain(database, 4, 4)
+    async with database.session() as session:
+        state = await session.get(State, ("owner", "state"))
+        survivor = await session.get(Stream, ("owner", "left"))
+        review = await session.get(Stream, ("owner", review_id))
+        assert state is not None and survivor is not None and review is not None
+        assert (state.processed_generation, state.decision_version) == (4, 4)
+        assert survivor.expected_cents == 1200 and review.expected_cents is None
+        assert await _counts(session) == counts
+
+
+@pytest.mark.parametrize(
+    ("merchant", "amount", "overrides", "posted_shift_days"),
+    [
+        ("Third Vendor", 1200, {}, 0),
+        ("Streamly", 1300, {}, 0),
+        ("Streamly", 1200, {"currency": "EUR"}, 0),
+        ("Streamly", 1200, {}, 7),
+    ],
+)
+@pytest.mark.asyncio
+async def test_descriptor_change_does_not_excuse_distinct_duplicate_facts(
+    database, merchant, amount, overrides, posted_shift_days
+) -> None:
+    review_id = await _released_review(database, confirmed=True)
+    await _change_released(
+        database,
+        merchant,
+        amount,
+        descriptor="STREAMLY PREMIUM",
+        evidence_overrides=overrides,
+        posted_shift_days=posted_shift_days,
+    )
+    async with database.session() as session:
+        before = await _counts(session)
+        with pytest.raises(Conflict):
+            await apply_released_correction(
+                session, "owner", await _command(session, review_id, "keep_duplicate")
+            )
+        await session.commit()
+    async with database.session() as session:
+        state = await session.get(State, ("owner", "state"))
+        assert state is not None and state.decision_version == 3
+        assert await _counts(session) == before
+
+
+@pytest.mark.asyncio
+async def test_descriptor_change_cannot_change_source_card(database) -> None:
+    await _released_review(database, confirmed=True)
+    with pytest.raises(IntegrityError, match="si_evidence_source"):
+        await _change_released(
+            database,
+            "Streamly",
+            1200,
+            descriptor="STREAMLY PREMIUM",
+            evidence_overrides={"card_id": "card-a"},
+        )
+
+
+@pytest.mark.asyncio
+async def test_descriptor_choice_rejects_new_source_in_raw_duplicate_group(
+    database,
+) -> None:
+    review_id = await _released_review(database, confirmed=True)
+    await _change_released(database, "Streamly", 1200, descriptor="STREAMLY PREMIUM")
+    async with database.session() as session:
+        original = await session.get(EvidenceVersion, ("owner", "again-b-1"))
+        assert original is not None
+        posted_date = DAY - timedelta(days=105)
+        session.add(
+            Transaction(
+                id="tx-b-4",
+                plaid_transaction_id="b-4",
+                card_account_id=original.card_id,
+                name="Streamly",
+                posted_date=posted_date,
+                amount_cents=1200,
+                currency_code="USD",
+                pending=False,
+            )
+        )
+        await session.flush()
+        session.add(
+            Source(
+                owner_id="owner",
+                id="b-4",
+                connection_id=original.connection_id,
+                card_id=original.card_id,
+                provider_id="b-4",
+            )
+        )
+        await session.flush()
+        session.add(
+            EvidenceVersion(
+                owner_id="owner",
+                id="new-b-4",
+                source_id="b-4",
+                valid_from=4,
+                connection_id=original.connection_id,
+                card_id=original.card_id,
+                institution_id=original.institution_id,
+                posted_date=posted_date,
+                amount_cents=1200,
+                currency="USD",
+                currency_source="explicit",
+                merchant="Streamly",
+                descriptor="STREAMLY PREMIUM",
+                category=original.category,
+                observed_at=OBSERVED + timedelta(days=1),
+            )
+        )
+        await session.commit()
+    async with database.session() as session:
+        before = await _counts(session)
+        with pytest.raises(Conflict, match="raw group has unrelated sources"):
+            await apply_released_correction(
+                session, "owner", await _command(session, review_id, "keep_duplicate")
+            )
+        await session.commit()
+    async with database.session() as session:
+        state = await session.get(State, ("owner", "state"))
+        assert state is not None and state.decision_version == 3
+        assert await _counts(session) == before
+
+
+@pytest.mark.parametrize(
+    ("changed", "selected", "recover"),
+    [
+        (("b-1",), ("b-1",), True),
+        (("b-1", "b-2", "b-3"), ("b-1", "b-2", "b-3"), True),
+        (("b-1", "b-2"), ("b-1",), False),
+    ],
+)
+@pytest.mark.asyncio
+async def test_renewed_duplicate_rejects_later_unreviewed_descriptor_change(
+    database, changed, selected, recover
+) -> None:
+    review_id = await _released_review(database, confirmed=True)
+    await _change_released(database, "Streamly", 1200, descriptor="STREAMLY PREMIUM")
+    async with database.session() as session:
+        await apply_released_correction(
+            session, "owner", await _command(session, review_id, "keep_duplicate")
+        )
+        await session.commit()
+    await _drain(database, 4, 4)
+    async with database.session() as session:
+        for source in changed:
+            old = await session.get(EvidenceVersion, ("owner", f"again-{source}"))
+            assert old is not None
+            old.valid_to = 5
+            session.add(
+                EvidenceVersion(
+                    owner_id="owner",
+                    id=f"later-{source}",
+                    source_id=source,
+                    valid_from=5,
+                    connection_id=old.connection_id,
+                    card_id=old.card_id,
+                    institution_id=old.institution_id,
+                    posted_date=old.posted_date,
+                    amount_cents=old.amount_cents,
+                    currency=old.currency,
+                    currency_source=old.currency_source,
+                    merchant=old.merchant,
+                    descriptor="STREAMLY PLUS",
+                    category=old.category,
+                    observed_at=OBSERVED + timedelta(days=2),
+                )
+            )
+        state = await session.get(State, ("owner", "state"))
+        assert state is not None
+        state.generation = 5
+        await session.commit()
+    with pytest.raises(Conflict, match="excluded source evidence changed"):
+        await _drain(database, 5, 4)
+    async with database.session() as session:
+        state = await session.get(State, ("owner", "state"))
+        survivor = await session.get(Stream, ("owner", "left"))
+        review = await session.get(Stream, ("owner", review_id))
+        assert state is not None and survivor is not None and review is not None
+        assert (state.processed_generation, state.decision_version) == (4, 4)
+        assert survivor.expected_cents == 1200 and review.expected_cents is None
+        before = await _counts(session)
+        command = await _command(
+            session,
+            review_id,
+            "keep_duplicate",
+            generation=5,
+            evidence_version_ids=tuple(f"later-{source}" for source in selected),
+        )
+        if recover:
+            await apply_released_correction(session, "owner", command)
+        else:
+            with pytest.raises(Conflict, match="not the original duplicate"):
+                await apply_released_correction(session, "owner", command)
+        await session.commit()
+    if not recover:
+        async with database.session() as session:
+            state = await session.get(State, ("owner", "state"))
+            assert state is not None
+            assert (state.processed_generation, state.decision_version) == (4, 4)
+            assert await _counts(session) == before
+        return
+    await _drain(database, 5, 5)
+    async with database.session() as session:
+        state = await session.get(State, ("owner", "state"))
+        survivor = await session.get(Stream, ("owner", "left"))
+        review = await session.get(Stream, ("owner", review_id))
+        assert state is not None and survivor is not None and review is not None
+        assert (state.processed_generation, state.decision_version) == (5, 5)
+        assert survivor.expected_cents == 1200 and review.expected_cents is None
+        assert await _counts(session) == (
+            before[0] + 1,
+            before[1] + len(selected),
+            before[2] + len(selected),
+        )
 
 
 @pytest.mark.asyncio

@@ -1778,6 +1778,9 @@ _CORRECTION_FACTS = (
     "category",
     "predecessor_id",
 )
+_DUPLICATE_CHOICE_FACTS = tuple(
+    field for field in _CORRECTION_FACTS if field != "descriptor"
+)
 
 
 async def apply_released_correction(
@@ -1911,8 +1914,6 @@ async def apply_released_correction(
         source not in latest
         or latest[source].action not in ("release", "exclude")
         or latest[source].stream_id != survivor.id
-        or latest[source].action == "exclude"
-        and command.disposition != "rereview"
         for source in sources
     ):
         raise Conflict("released correction source choice changed")
@@ -1959,6 +1960,20 @@ async def apply_released_correction(
         or structural is None
     ):
         raise Conflict("released correction merge history unavailable")
+    if command.disposition == "keep_duplicate" and any(
+        latest[source].action == "exclude"
+        and not any(
+            row.source_id == source
+            and row.action == "release"
+            and row.stream_id == survivor.id
+            and structural_version
+            < row.decision_version
+            < latest[source].decision_version
+            for row in assignments
+        )
+        for source in sources
+    ):
+        raise Conflict("released correction source was not released")
     memberships = (
         await session.scalars(
             select(Membership)
@@ -2098,8 +2113,11 @@ async def apply_released_correction(
             for other in other_sources
         ):
             raise Conflict("released correction raw group has unrelated sources")
-        # A renewed duplicate exclusion is limited to the original structural
-        # merge's exact bank facts. This is stronger than merchant-name matching.
+        # A renewed duplicate exclusion keeps the original structural merge's
+        # bank facts. A changed descriptor can be explicitly excluded when the
+        # merchant, provenance, amount and canonical slot still prove a duplicate.
+        # Unchosen excluded siblings remain bound to their original facts, or
+        # to the complete facts of a later processed owner exclusion.
         retired_closes = [
             row.valid_to
             for row in memberships
@@ -2117,11 +2135,93 @@ async def apply_released_correction(
                 decision_version=structural_version,
             )
         }
+        approved_others: dict[str, EvidenceRow] = {}
+        renewed_others = {
+            source
+            for source in other_sources
+            if latest[source].decision_version != structural_version
+        }
+        if renewed_others:
+            decisions = {
+                row.version: row
+                for row in (
+                    await session.scalars(
+                        select(Decision).where(
+                            Decision.owner_id == owner_id,
+                            Decision.version.in_(
+                                {
+                                    latest[source].decision_version
+                                    for source in renewed_others
+                                }
+                            ),
+                        )
+                    )
+                ).all()
+            }
+            open_siblings = {
+                row.source_id: row
+                for row in (
+                    await session.scalars(
+                        select(Membership).where(
+                            Membership.owner_id == owner_id,
+                            Membership.source_id.in_(renewed_others),
+                            Membership.valid_to.is_(None),
+                        )
+                    )
+                ).all()
+            }
+            for source in renewed_others:
+                choice = decisions.get(latest[source].decision_version)
+                member = open_siblings.get(source)
+                if (
+                    choice is None
+                    or choice.action != "edit"
+                    or member is None
+                    or member.stream_id != survivor.id
+                    or not merge_generation
+                    < member.valid_from
+                    <= state.processed_generation
+                    or not any(
+                        row.source_id == source
+                        and row.stream_id == survivor.id
+                        and row.action == "release"
+                        and structural_version
+                        < row.decision_version
+                        < latest[source].decision_version
+                        for row in assignments
+                    )
+                ):
+                    raise Conflict(
+                        "released correction sibling owner proof unavailable"
+                    )
+                at_choice = {
+                    row.source_id: row
+                    for row in await load_evidence(
+                        session,
+                        owner_id,
+                        member.valid_from,
+                        decision_version=latest[source].decision_version,
+                    )
+                }
+                if source not in at_choice:
+                    raise Conflict("released correction sibling evidence unavailable")
+                approved_others[source] = at_choice[source]
         if any(
             source not in original
             or any(
-                getattr(current[source], field) != getattr(original[source], field)
-                for field in _CORRECTION_FACTS
+                getattr(current[source], field)
+                != getattr(approved_others.get(source, original[source]), field)
+                for field in (
+                    _CORRECTION_FACTS
+                    if source in other_sources
+                    else _DUPLICATE_CHOICE_FACTS
+                )
+            )
+            or source in approved_others
+            and any(
+                getattr(approved_others[source], field)
+                != getattr(original[source], field)
+                for field in _DUPLICATE_CHOICE_FACTS
             )
             for source in sources | other_sources
         ):
