@@ -833,6 +833,135 @@ def test_confirmed_month_end_anchor_accepts_clamped_next_month():
     assert resolved.next_date == date(2026, 3, 28)
 
 
+def test_confirmed_month_end_clamp_cannot_hide_corrected_future_phase():
+    before = (
+        posting("a", date(2026, 1, 31), category="Utilities"),
+        posting("b", date(2026, 2, 28), category="Utilities"),
+    )
+    corrected_rows = (
+        posting("a", date(2026, 2, 24), category="Utilities"),
+        posting("b", date(2026, 3, 24), category="Utilities"),
+    )
+    (old,) = detect(
+        group(before, date(2026, 3, 1)), date(2026, 3, 1), DetectionConfig()
+    )
+    (corrected,) = detect(
+        group(corrected_rows, date(2026, 3, 25)),
+        date(2026, 3, 25),
+        DetectionConfig(),
+    )
+    assert old.key == corrected.key
+    assert old.kind is corrected.kind is StreamKind.BILL
+    assert old.confidence is corrected.confidence is Confidence.PROBABLE
+    assert old.frequency is corrected.frequency is Frequency.MONTHLY
+    assert old.expected == corrected.expected == Money("USD", 1200)
+    assert old.anchor == date(2025, 12, 31)
+    assert corrected.anchor == date(2026, 2, 24)
+    assert old.next_date == date(2026, 3, 31)
+    assert corrected.next_date == date(2026, 4, 24)
+
+    confirmed = next_settings(
+        DecisionSettings("stable"),
+        DecisionCommand("stable", 0, 0, 1, "confirm", date(2026, 3, 1)),
+        old,
+    )
+    stream = Link(
+        "stable",
+        corrected.key,
+        corrected.evidence_ids,
+        date(2026, 3, 24),
+        date(2026, 3, 25),
+    )
+    (drifted,) = resolve((corrected,), (confirmed,), (stream,), date(2026, 3, 25))
+    assert drifted.lifecycle is Lifecycle.ACTIVE
+    assert drifted.historically_recognized
+    assert not drifted.included and drifted.next_date is None
+    assert drifted.expected is None
+    assert any(reason.code == "anchor_conflict" for reason in drifted.reasons)
+
+    fresh = next_settings(
+        confirmed,
+        DecisionCommand(
+            "stable", 0, confirmed.version, 1, "confirm", date(2026, 3, 25)
+        ),
+        corrected,
+    )
+    (accepted,) = resolve((corrected,), (fresh,), (stream,), date(2026, 3, 25))
+    assert accepted.historically_recognized and accepted.included
+    assert accepted.next_date == date(2026, 4, 24)
+
+
+@pytest.mark.parametrize(
+    ("february_day", "included"),
+    ((24, False), (25, False), (26, False), (27, True), (28, True)),
+)
+def test_confirmed_clamped_monthly_phase_checks_following_months(
+    february_day, included
+):
+    old = replace(
+        prediction(confidence=Confidence.PROBABLE, kind=StreamKind.BILL),
+        anchor=date(2025, 12, 31),
+        next_date=date(2026, 3, 31),
+    )
+    confirmed = next_settings(
+        DecisionSettings("stable"),
+        DecisionCommand("stable", 0, 0, 1, "confirm", date(2026, 3, 1)),
+        old,
+    )
+    corrected_anchor = date(2026, 2, february_day)
+    last_posted = date(2026, 3, february_day)
+    corrected = replace(
+        old,
+        anchor=corrected_anchor,
+        next_date=date(2026, 4, february_day),
+    )
+    stream = Link("stable", old.key, old.evidence_ids, last_posted, date(2026, 3, 29))
+    (resolved,) = resolve((corrected,), (confirmed,), (stream,), date(2026, 3, 29))
+    assert resolved.historically_recognized
+    assert resolved.included is included
+    assert resolved.next_date == (corrected.next_date if included else None)
+
+
+def test_confirmed_leap_month_end_phase_survives_february_clamp():
+    old = replace(
+        prediction(confidence=Confidence.PROBABLE, kind=StreamKind.BILL),
+        anchor=date(2024, 1, 31),
+        next_date=date(2024, 2, 29),
+    )
+    confirmed = next_settings(
+        DecisionSettings("stable"),
+        DecisionCommand("stable", 0, 0, 1, "confirm", date(2024, 2, 1)),
+        old,
+    )
+    moved = replace(old, anchor=date(2024, 2, 29), next_date=date(2024, 3, 29))
+    stream = Link(
+        "stable", old.key, old.evidence_ids, date(2024, 2, 29), date(2024, 3, 1)
+    )
+    (resolved,) = resolve((moved,), (confirmed,), (stream,), date(2024, 3, 1))
+    assert resolved.historically_recognized and resolved.included
+    assert resolved.next_date == date(2024, 3, 29)
+
+
+def test_confirmed_phase_compares_only_representable_future_slots():
+    bill = replace(
+        prediction(confidence=Confidence.PROBABLE, kind=StreamKind.BILL),
+        frequency=Frequency.ANNUAL,
+        anchor=date(9998, 12, 5),
+        next_date=date(9999, 12, 5),
+    )
+    confirmed = next_settings(
+        DecisionSettings("stable"),
+        DecisionCommand("stable", 0, 0, 1, "confirm", date(9998, 12, 5)),
+        bill,
+    )
+    stream = Link(
+        "stable", bill.key, bill.evidence_ids, date(9998, 12, 5), date(9998, 12, 6)
+    )
+    (resolved,) = resolve((bill,), (confirmed,), (stream,), date(9998, 12, 6))
+    assert resolved.historically_recognized and resolved.included
+    assert resolved.next_date == date(9999, 12, 5)
+
+
 @pytest.mark.parametrize(
     ("corrected_anchor", "included"),
     (

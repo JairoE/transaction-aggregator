@@ -136,6 +136,42 @@ def _needs_cadence_confirmation(
     return choice.frequency is not None and choice.frequency != prediction.frequency
 
 
+def _phase_aligned_from(earlier: date, later: date, frequency: Frequency) -> bool:
+    """Match an anchor to a slot, then check that their future slots agree."""
+    drift = _DRIFT_DAYS[frequency]
+    for index in range(10_000):
+        try:
+            slot = slot_at(earlier, frequency, index)
+        except (OverflowError, ValueError):
+            break
+        delta = (slot - later).days
+        if delta > drift:
+            break
+        if abs(delta) > drift:
+            continue
+        # A clamped February slot can coincide with a different billing
+        # phase. Twenty-four slots cover two years for monthly schedules and
+        # multiple leap years for longer calendar cadences.
+        for offset in range(24):
+            earlier_slot = later_slot = None
+            try:
+                earlier_slot = slot_at(earlier, frequency, index + offset)
+            except (OverflowError, ValueError):
+                pass
+            try:
+                later_slot = slot_at(later, frequency, offset)
+            except (OverflowError, ValueError):
+                pass
+            if earlier_slot is None or later_slot is None:
+                # Both series have ended at date.max, so no later forecast
+                # can expose a different phase. One ending first is a split.
+                return earlier_slot is later_slot
+            if abs((earlier_slot - later_slot).days) > drift:
+                return False
+        return True
+    return False
+
+
 def _anchor_conflict(
     choice: DecisionSettings | None,
     prediction: Prediction | None,
@@ -155,11 +191,11 @@ def _anchor_conflict(
     if type(old) is not date or type(new) is not date:
         return True
     # The first selected observation can move forward or backward by whole
-    # slots after a correction. Compare the phase in either direction instead
-    # of comparing raw anchor dates.
+    # slots after a correction. Compare corresponding future slots in either
+    # direction instead of accepting one matching (possibly clamped) date.
     return not (
-        _aligned_last_posting(old, frequency, new)
-        or _aligned_last_posting(new, frequency, old)
+        _phase_aligned_from(old, new, frequency)
+        or _phase_aligned_from(new, old, frequency)
     )
 
 
