@@ -13,13 +13,19 @@ from datetime import date
 from sqlalchemy import or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.models import BankConnection, CardAccount
-from app.reporting.domain import Evidence, Frequency, Money, StreamKind
+from app.models import BankConnection, CardAccount, new_id
+from app.reporting.domain import Confidence, Evidence, Frequency, Money, StreamKind
 from app.reporting.money import is_supported_currency
 
 from .cadence import best_fit, slot_at
 from .confidence import assess
-from .decisions import UNSET, DecisionCommand, DecisionSettings, next_settings
+from .decisions import (
+    UNSET,
+    DecisionCommand,
+    DecisionSettings,
+    SplitPart,
+    next_settings,
+)
 from .detection import ALGORITHM_VERSION, DetectionConfig, Prediction, detect
 from .eligibility import to_evidence
 from .grouping import Candidate, compatible_price, group
@@ -464,6 +470,153 @@ def _merge_shape(command: DecisionCommand) -> set[str]:
     return set(ids)
 
 
+def _split_shape(command: DecisionCommand) -> tuple[SplitPart, ...]:
+    """Require a bounded, explicit partition of current evidence versions."""
+    parts = command.parts
+    if (
+        type(parts) is not tuple
+        or not 2 <= len(parts) <= 16
+        or sum(type(part) is SplitPart and part.retain_id is True for part in parts)
+        != 1
+        or command.related_id is not None
+        or command.related_version is not None
+        or command.canonical_ids
+        or command.evidence_version_ids
+        or command.currency is not None
+        or command.name is not UNSET
+        or command.frequency is not UNSET
+        or command.expected is not UNSET
+    ):
+        raise ValueError("invalid stream split")
+    identifiers: list[str] = []
+    for part in parts:
+        if (
+            type(part) is not SplitPart
+            or type(part.retain_id) is not bool
+            or type(part.evidence_ids) is not tuple
+            or not 1 <= len(part.evidence_ids) <= 256
+            or any(
+                type(identifier) is not str or not identifier
+                for identifier in part.evidence_ids
+            )
+            or type(part.confirmed) is not bool
+            or type(part.dismissed) is not bool
+            or (part.confirmed and part.dismissed)
+            or (
+                part.name is not UNSET
+                and part.name is not None
+                and type(part.name) is not str
+            )
+            or (
+                part.frequency is not UNSET
+                and part.frequency is not None
+                and type(part.frequency) is not Frequency
+            )
+            or (
+                part.expected is not UNSET
+                and part.expected is not None
+                and not isinstance(part.expected, Money)
+            )
+        ):
+            raise ValueError("invalid split part")
+        identifiers.extend(part.evidence_ids)
+    if len(identifiers) != len(set(identifiers)):
+        raise ValueError("split evidence version repeated")
+    return parts
+
+
+def _split_prediction(
+    key: str,
+    rows: tuple[EvidenceRow, ...],
+    effective_date: date,
+    algorithm_version: str,
+    config_version: str,
+    *,
+    require_supported: bool = False,
+) -> Prediction:
+    """Fit one child from current posted facts, never the stream projection."""
+    evidence = tuple(
+        sorted(
+            (to_evidence(row) for row in rows),
+            key=lambda row: (row.posted_date, row.id),
+        )
+    )
+    candidate = Candidate(key, evidence, ())
+    fit = best_fit(evidence, effective_date)
+    judgment = assess(candidate, fit, (), effective_date)
+    supported = bool(
+        fit is not None
+        and not fit.unmatched
+        and len(fit.matched) == len(evidence)
+        and fit.longest_gap <= 1
+        and judgment.kind
+        in (StreamKind.SUBSCRIPTION, StreamKind.BILL, StreamKind.INSTALLMENT)
+        and judgment.expected is not None
+        and judgment.next_date is not None
+        and is_supported_currency(judgment.expected.currency)
+    )
+    if require_supported and not supported:
+        raise Conflict("split child lacks supported recurrence")
+    return Prediction(
+        key,
+        tuple(row.id for row in evidence),
+        judgment.kind,
+        fit.frequency if fit else None,
+        fit.anchor if fit else None,
+        judgment.confidence if supported else Confidence.POSSIBLE,
+        judgment.expected if supported else None,
+        judgment.next_date if supported else None,
+        judgment.reasons,
+        (),
+        algorithm_version,
+        config_version,
+    )
+
+
+def _split_settings(
+    part: SplitPart,
+    prediction: Prediction,
+    stream_id: str,
+    version: int,
+    effective_date: date,
+) -> DecisionSettings:
+    if part.confirmed and (
+        prediction.frequency is None
+        or prediction.anchor is None
+        or prediction.expected is None
+        or prediction.next_date is None
+    ):
+        raise Conflict("split child cannot confirm unsupported recurrence")
+    name = None if part.name is UNSET else part.name
+    if name is not None:
+        name = name.strip()
+        if not name or len(name) > 120:
+            raise ValueError("invalid split display name")
+    frequency = None if part.frequency is UNSET else part.frequency
+    if frequency is not None and frequency != prediction.frequency:
+        raise Conflict("split frequency differs from posted recurrence")
+    expected = None if part.expected is UNSET else part.expected
+    if expected is not None and (
+        expected.cents <= 0
+        or prediction.expected is None
+        or expected.currency != prediction.expected.currency
+    ):
+        raise Conflict("split amount conflicts with posted currency")
+    return DecisionSettings(
+        stream_id,
+        version=version,
+        effective_date=effective_date,
+        name=name,
+        frequency=frequency,
+        expected=expected,
+        confirmed=part.confirmed,
+        dismissed=part.dismissed,
+        confirmed_frequency=prediction.frequency if part.confirmed else None,
+        confirmed_currency=prediction.expected.currency if part.confirmed else None,
+        confirmed_anchor=prediction.anchor if part.confirmed else None,
+    )
+
+
 def _merge_choices(
     command: DecisionCommand,
     survivor: DecisionSettings,
@@ -849,6 +1002,271 @@ async def _merge(
     )
 
 
+async def _split(
+    session: AsyncSession,
+    owner_id: str,
+    command: DecisionCommand,
+    state: State,
+    original: Stream,
+    parts: tuple[SplitPart, ...],
+) -> tuple[StreamVersion, ...]:
+    """Partition one current raw track and bind each child to exact versions."""
+    if state.processed_date != command.effective_date:
+        raise Conflict("split needs the current processed date")
+    detected = await _verified_prediction(
+        session, owner_id, state, original, command.effective_date
+    )
+    if detected is None or detected.duplicate_keys:
+        raise Conflict("split needs one current undisputed detector track")
+    members = (
+        await session.scalars(
+            select(Membership)
+            .where(
+                Membership.owner_id == owner_id,
+                Membership.stream_id == original.id,
+                Membership.valid_to.is_(None),
+            )
+            .execution_options(populate_existing=True)
+        )
+    ).all()
+    source_ids = set(detected.evidence_ids)
+    if (
+        len(members) != len(source_ids)
+        or {row.source_id for row in members} != source_ids
+        or any(row.valid_from > state.generation for row in members)
+    ):
+        raise Conflict("split memberships changed")
+    visible = await load_evidence(
+        session, owner_id, state.generation, decision_version=state.decision_version
+    )
+    by_version = {row.version_id: row for row in visible}
+    selected_ids = {identifier for part in parts for identifier in part.evidence_ids}
+    selected = tuple(
+        by_version[identifier]
+        for identifier in selected_ids
+        if identifier in by_version
+    )
+    if (
+        len(selected) != len(source_ids)
+        or len(selected_ids) != len(source_ids)
+        or {row.source_id for row in selected} != source_ids
+        or any(
+            row.valid_to is not None
+            or row.posted_date > command.effective_date
+            or row.amount_cents <= 0
+            or row.currency_source not in ("explicit", "owner_confirmed")
+            or not is_supported_currency(row.currency)
+            for row in selected
+        )
+    ):
+        raise Conflict("split requires every current supported purchase version")
+    sources = (
+        await session.scalars(
+            select(Source)
+            .where(Source.owner_id == owner_id, Source.id.in_(source_ids))
+            .execution_options(populate_existing=True)
+        )
+    ).all()
+    source_by_id = {row.id: row for row in sources}
+    if len(source_by_id) != len(source_ids) or any(
+        source_by_id[row.source_id].connection_id != row.connection_id
+        or source_by_id[row.source_id].card_id != row.card_id
+        for row in selected
+    ):
+        raise Conflict("split source provenance changed")
+    banks = (
+        await session.scalars(
+            select(BankConnection)
+            .where(
+                BankConnection.owner_id == owner_id,
+                BankConnection.id.in_({row.connection_id for row in selected}),
+            )
+            .execution_options(populate_existing=True)
+        )
+    ).all()
+    cards = (
+        await session.scalars(
+            select(CardAccount)
+            .where(CardAccount.id.in_({row.card_id for row in selected}))
+            .execution_options(populate_existing=True)
+        )
+    ).all()
+    bank_by_id = {row.id: row for row in banks}
+    card_by_id = {row.id: row for row in cards}
+    if any(
+        row.connection_id not in bank_by_id
+        or bank_by_id[row.connection_id].lifecycle_status != "active"
+        or row.card_id not in card_by_id
+        or card_by_id[row.card_id].connection_id != row.connection_id
+        for row in selected
+    ):
+        raise Conflict("split bank provenance unavailable")
+    assignments = (
+        await session.scalars(
+            select(Assignment)
+            .where(
+                Assignment.owner_id == owner_id,
+                Assignment.source_id.in_(source_ids),
+            )
+            .order_by(Assignment.decision_version, Assignment.id)
+            .execution_options(populate_existing=True)
+        )
+    ).all()
+    latest = {row.source_id: row for row in assignments}
+    if any(
+        source_id in latest
+        and (
+            latest[source_id].action == "exclude"
+            or (
+                latest[source_id].action == "pin"
+                and latest[source_id].stream_id != original.id
+            )
+        )
+        for source_id in source_ids
+    ):
+        raise Conflict("split source assignment changed")
+    # A nearby credit without a direct predecessor must not be attributed to
+    # one of two new plans by coincidence. The report allocator still owns
+    # the exact purchase/credit match within a single child.
+    part_for_source = {
+        by_version[identifier].source_id: index
+        for index, part in enumerate(parts)
+        for identifier in part.evidence_ids
+    }
+    for credit in visible:
+        if credit.amount_cents >= 0 or credit.posted_date > command.effective_date:
+            continue
+        if credit.predecessor_id in part_for_source:
+            continue
+        credit_merchant = identify(to_evidence(credit))
+        if credit_merchant is None:
+            continue
+        candidates = {
+            part_for_source[purchase.source_id]
+            for purchase in selected
+            if credit.card_id == purchase.card_id
+            and credit.currency == purchase.currency
+            and identify(to_evidence(purchase)) == credit_merchant
+            and 0 <= (credit.posted_date - purchase.posted_date).days <= 120
+        }
+        if len(candidates) > 1:
+            raise Conflict("credit allocation crosses split children")
+    predictions = []
+    for index, part in enumerate(parts):
+        rows = tuple(by_version[identifier] for identifier in part.evidence_ids)
+        key = f"{detected.key}:split:{index}"
+        prediction = _split_prediction(
+            key,
+            rows,
+            command.effective_date,
+            detected.algorithm_version,
+            detected.config_version,
+            require_supported=part.confirmed,
+        )
+        if len({identify(to_evidence(row)) for row in rows}) != 1:
+            raise Conflict("split child merchant identity differs")
+        predictions.append(prediction)
+    edges = (
+        await session.execute(
+            select(Lineage.parent_id, Lineage.child_id).where(
+                Lineage.owner_id == owner_id
+            )
+        )
+    ).all()
+    new_ids = [original.id if part.retain_id else new_id() for part in parts]
+    for target_id in new_ids:
+        if target_id != original.id:
+            validate_lineage(edges, (original.id, target_id))
+    settings = tuple(
+        _split_settings(
+            part,
+            prediction,
+            new_ids[index],
+            state.decision_version + index + 1,
+            command.effective_date,
+        )
+        for index, (part, prediction) in enumerate(zip(parts, predictions, strict=True))
+    )
+    retained_version = next(
+        settings[index].version for index, part in enumerate(parts) if part.retain_id
+    )
+    new_generation = state.generation + 1
+    async with session.begin_nested():
+        targets = []
+        for index, target_id in enumerate(new_ids):
+            if target_id == original.id:
+                target = original
+                target.version += 1
+            else:
+                target = Stream(owner_id=owner_id, id=target_id, version=1)
+                session.add(target)
+            target.status = "unsupported"
+            target.prediction_key = None
+            target.kind = None
+            target.confidence = None
+            target.frequency = None
+            target.anchor = None
+            target.next_date = None
+            target.expected_cents = None
+            target.expected_currency = None
+            target.reasons = None
+            target.duplicate_keys = None
+            targets.append(target)
+        await session.flush()
+        for index, target in enumerate(targets):
+            session.add(_record(owner_id, "split", settings[index]))
+            await session.flush()
+            if target is not original:
+                session.add(
+                    Lineage(
+                        owner_id=owner_id,
+                        parent_id=original.id,
+                        child_id=target.id,
+                        decision_version=retained_version,
+                    )
+                )
+        await session.flush()
+        for membership in members:
+            if new_ids[part_for_source[membership.source_id]] != original.id:
+                membership.valid_to = new_generation
+        await session.flush()
+        for membership in members:
+            target_id = new_ids[part_for_source[membership.source_id]]
+            if target_id != original.id:
+                session.add(
+                    Membership(
+                        owner_id=owner_id,
+                        stream_id=target_id,
+                        source_id=membership.source_id,
+                        valid_from=new_generation,
+                    )
+                )
+            session.add(
+                Assignment(
+                    owner_id=owner_id,
+                    source_id=membership.source_id,
+                    stream_id=target_id,
+                    decision_version=settings[
+                        part_for_source[membership.source_id]
+                    ].version,
+                    action="pin",
+                )
+            )
+        state.generation = new_generation
+        state.decision_version = settings[-1].version
+        await session.flush()
+    return tuple(
+        StreamVersion(
+            target.id,
+            target.version,
+            target.status,
+            target.prediction_key,
+            state.decision_version,
+        )
+        for target in targets
+    )
+
+
 async def apply_decision(
     session: AsyncSession, owner_id: str, command: DecisionCommand
 ) -> tuple[StreamVersion, ...]:
@@ -861,15 +1279,18 @@ async def apply_decision(
         "edit",
         "confirm_currency",
         "merge",
+        "split",
     }:
         raise ValueError("decision action requires its own guarded writer")
     canonical_ids = _merge_shape(command) if command.action == "merge" else None
+    split_parts = _split_shape(command) if command.action == "split" else None
     review_ids = (
         _currency_review_ids(command) if command.action == "confirm_currency" else None
     )
     if (
         review_ids is None
         and canonical_ids is None
+        and split_parts is None
         and (
             command.related_id is not None
             or command.related_version is not None
@@ -900,6 +1321,8 @@ async def apply_decision(
         raise Conflict("stream version changed")
     if canonical_ids is not None:
         return await _merge(session, owner_id, command, state, stream, canonical_ids)
+    if split_parts is not None:
+        return await _split(session, owner_id, command, state, stream, split_parts)
     if review_ids is not None:
         return await _review_currency(
             session, owner_id, command, state, stream, review_ids

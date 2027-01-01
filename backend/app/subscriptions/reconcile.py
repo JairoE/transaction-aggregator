@@ -7,7 +7,7 @@ from datetime import date
 from typing import Sequence
 from zoneinfo import ZoneInfo
 
-from sqlalchemy import select, update
+from sqlalchemy import and_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models import BankConnection, new_id
@@ -28,6 +28,8 @@ from .decision_store import (
     Conflict as DecisionConflict,
     NotFound as DecisionNotFound,
     StreamVersion,
+    _slot_index,
+    _split_prediction,
     apply_decision as _apply_decision,
     settings_from_row,
 )
@@ -789,7 +791,7 @@ async def _latest_decisions(
 
 async def _pins(
     session: AsyncSession, owner_id: str
-) -> tuple[dict[str, str], set[str], dict[str, int]]:
+) -> tuple[dict[str, str], set[str], dict[str, int], set[str]]:
     rows = (
         await session.scalars(
             select(Assignment)
@@ -829,6 +831,7 @@ async def _pins(
             for source_id, row in latest.items()
             if row.action == "exclude" and row.decision_version in merge_versions
         },
+        set(latest),
     )
 
 
@@ -1240,6 +1243,191 @@ async def _guard_corrected_merge_exclusions(
             raise Conflict("excluded source evidence changed; owner review required")
 
 
+async def _guard_changed_split_returns(
+    session: AsyncSession,
+    owner_id: str,
+    prior_generation: int,
+    decision_version: int,
+    split_ids: set[str],
+    memberships: Sequence[Membership],
+    raw_sources: set[str],
+    previous: dict[str, EvidenceRow],
+    current: dict[str, EvidenceRow],
+) -> None:
+    """A split child cannot inherit consent from a changed return after absence.
+
+    The immediately prior processed generation has no facts for an absent
+    Source. Its latest historical Membership start proves one exact set of
+    facts was reconciled to this split child. Later bank versions may have
+    existed without ever being processed, so they cannot establish a new
+    confirmation baseline.
+    """
+    returning = (raw_sources & current.keys()) - previous.keys()
+    if not split_ids or not returning:
+        return
+    latest: dict[str, Membership] = {}
+    for row in memberships:
+        if row.source_id not in returning or row.valid_from > prior_generation:
+            continue
+        prior = latest.get(row.source_id)
+        if prior is None or row.valid_from > prior.valid_from:
+            latest[row.source_id] = row
+    baselines: dict[int, dict[str, EvidenceRow]] = {}
+    for source_id in sorted(returning):
+        membership = latest.get(source_id)
+        if membership is None or membership.stream_id not in split_ids:
+            continue
+        generation = membership.valid_from
+        if generation not in baselines:
+            baselines[generation] = {
+                row.source_id: row
+                for row in await load_evidence(
+                    session,
+                    owner_id,
+                    generation,
+                    decision_version=decision_version,
+                )
+            }
+        baseline = baselines[generation].get(source_id)
+        if baseline is None or not _same_versioned_facts(current[source_id], baseline):
+            raise Conflict("split source evidence changed; owner review required")
+
+
+def _unique_future_split_target(
+    source: EvidenceRow,
+    pinned_rows: dict[str, list[EvidenceRow]],
+    as_of: date,
+    algorithm_version: str,
+    config_version: str,
+) -> str | None:
+    """Choose a child only from one current raw merchant and cadence phase."""
+    compatible = []
+    for target_id, rows in pinned_rows.items():
+        if len(rows) < 2:
+            continue
+        old_merchant = _merchant_key(rows)
+        if old_merchant is None or _merchant_key((*rows, source)) != old_merchant:
+            continue
+        prior = _split_prediction(
+            "split-prior", tuple(rows), as_of, algorithm_version, config_version
+        )
+        if prior.expected is None or prior.frequency is None or prior.anchor is None:
+            continue
+        price_delta = abs(source.amount_cents - prior.expected.cents)
+        if (
+            source.currency != prior.expected.currency
+            or source.currency_source not in ("explicit", "owner_confirmed")
+            or source.amount_cents <= 0
+            or (price_delta > 50 and price_delta * 20 > prior.expected.cents)
+        ):
+            # One out-of-band step may be provisional, even if the detector
+            # refit has a non-null expected amount. It cannot establish a
+            # confirmed child's next price or identify a new split member.
+            continue
+        new_slot = _slot_index(prior.anchor, prior.frequency, source.posted_date)
+        occupied = {
+            _slot_index(prior.anchor, prior.frequency, row.posted_date) for row in rows
+        }
+        if new_slot is None or new_slot in occupied or None in occupied:
+            continue
+        proposed = _split_prediction(
+            "split-future",
+            (*rows, source),
+            as_of,
+            algorithm_version,
+            config_version,
+        )
+        if (
+            proposed.expected is not None
+            and proposed.frequency == prior.frequency
+            and proposed.anchor == prior.anchor
+            and proposed.expected.currency == prior.expected.currency
+        ):
+            compatible.append(target_id)
+    return compatible[0] if len(compatible) == 1 else None
+
+
+def _partition_owner_splits(
+    predictions: Sequence[Prediction],
+    pins: dict[str, str],
+    excluded: set[str],
+    by_source: dict[str, EvidenceRow],
+    as_of: date,
+    split_families: tuple[frozenset[str], ...],
+) -> tuple[Prediction, ...]:
+    """Refit each pinned child of one raw grouped detector candidate."""
+    result = []
+    for prediction in predictions:
+        targets = {
+            pins[source_id]
+            for source_id in prediction.evidence_ids
+            if source_id in pins
+        }
+        future_sources = sorted(
+            (source for source in prediction.evidence_ids if source not in pins),
+            key=lambda source: (by_source[source].posted_date, source),
+        )
+        split_targets = set().union(*split_families) if split_families else set()
+        if not targets or (
+            len(targets) == 1
+            and (not future_sources or not targets.intersection(split_targets))
+        ):
+            result.append(prediction)
+            continue
+        related = [family for family in split_families if targets <= family]
+        if (
+            not related
+            or prediction.algorithm_version != ALGORITHM_VERSION
+            or excluded.intersection(prediction.evidence_ids)
+            or prediction.duplicate_keys
+        ):
+            raise Conflict("split has uncertain future source or duplicate")
+        if future_sources:
+            if len(related) != 1:
+                raise Conflict("split has uncertain future source or duplicate")
+            pinned_rows = {
+                target_id: [
+                    by_source[source_id]
+                    for source_id, target in pins.items()
+                    if target == target_id and source_id in by_source
+                ]
+                for target_id in related[0]
+            }
+            for source_id in future_sources:
+                target_id = _unique_future_split_target(
+                    by_source[source_id],
+                    pinned_rows,
+                    as_of,
+                    prediction.algorithm_version,
+                    prediction.config_version,
+                )
+                if target_id is None or (
+                    len(targets) == 1 and target_id not in targets
+                ):
+                    raise Conflict("split has uncertain future source or duplicate")
+                pins[source_id] = target_id
+                pinned_rows[target_id].append(by_source[source_id])
+        if len(targets) == 1:
+            result.append(prediction)
+            continue
+        for target_id in sorted(targets):
+            rows = tuple(
+                by_source[source_id]
+                for source_id in prediction.evidence_ids
+                if pins[source_id] == target_id
+            )
+            result.append(
+                _split_prediction(
+                    f"{prediction.key}:owner-split:{target_id}",
+                    rows,
+                    as_of,
+                    prediction.algorithm_version,
+                    prediction.config_version,
+                )
+            )
+    return tuple(sorted(result, key=lambda item: item.key))
+
+
 async def _locked_state(session: AsyncSession, owner_id: str) -> State:
     # UPDATE, including a no-op, acquires SQLite's writer lock before any
     # identity or decision read. The caller still owns commit or rollback.
@@ -1417,7 +1605,7 @@ async def reconcile(
         for stream in streams
         if stream.status != "merged"
     ]
-    pins, excluded, merge_excluded = await _pins(session, owner_id)
+    pins, excluded, merge_excluded, manually_assigned = await _pins(session, owner_id)
     await _guard_corrected_merge_exclusions(
         session, owner_id, merge_excluded, set(assigned_sources), by_source
     )
@@ -1435,8 +1623,60 @@ async def reconcile(
             as_of,
         )
     )
+    split_edges = (
+        await session.execute(
+            select(Lineage.parent_id, Lineage.child_id, Lineage.decision_version)
+            .join(
+                Decision,
+                and_(
+                    Decision.owner_id == Lineage.owner_id,
+                    Decision.version == Lineage.decision_version,
+                    Decision.stream_id == Lineage.parent_id,
+                    Decision.action == "split",
+                ),
+            )
+            .where(Lineage.owner_id == owner_id)
+        )
+    ).all()
+    families: dict[tuple[str, int], set[str]] = {}
+    for parent_id, child_id, decision_version in split_edges:
+        families.setdefault((parent_id, decision_version), {parent_id}).add(child_id)
+    active_split_ids = (
+        set().union(*families.values())
+        & {stream.id for stream in streams if stream.status != "merged"}
+        if families
+        else set()
+    )
+    await _guard_changed_split_returns(
+        session,
+        owner_id,
+        prior_generation,
+        state.decision_version,
+        active_split_ids,
+        all_memberships,
+        set(assigned_sources),
+        history_by_source,
+        by_source,
+    )
+    for source_id, membership in membership_by_source.items():
+        if (
+            source_id not in manually_assigned
+            and source_id in by_source
+            and membership.stream_id in active_split_ids
+            and membership.valid_from <= prior_generation
+        ):
+            # A prior successful automatic continuation is a local identity
+            # hint, not a manual Assignment. Keep its child on a correction.
+            pins[source_id] = membership.stream_id
     effective_predictions = _combine_owner_merges(
-        predictions,
+        _partition_owner_splits(
+            predictions,
+            pins,
+            excluded,
+            by_source,
+            as_of,
+            tuple(frozenset(ids) for ids in families.values()),
+        ),
         pins,
         excluded,
         by_source,
