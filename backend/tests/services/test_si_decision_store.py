@@ -9,7 +9,7 @@ from sqlalchemy.exc import IntegrityError
 from app.models import BankConnection, CardAccount, Owner, Transaction
 from app.reporting.domain import Evidence, Frequency, Money
 from app.subscriptions.decisions import DecisionCommand, UNSET
-from app.subscriptions.detection import DetectionConfig, detect
+from app.subscriptions.detection import ALGORITHM_VERSION, DetectionConfig, detect
 from app.subscriptions.grouping import group
 from app.subscriptions.models import (
     CurrencyApproval,
@@ -73,7 +73,7 @@ async def _seed(database, *, evidence: bool = True) -> str | None:
                     processed_generation=1,
                     decision_version=0,
                     processed_date=DAY,
-                    algorithm_version="2",
+                    algorithm_version=ALGORITHM_VERSION,
                     config_version="1",
                 )
             )
