@@ -134,8 +134,71 @@ async def test_identity_replay_removal_and_readd(cache):
     await cache.execute(
         update(CardAccount).where(CardAccount.id == "card-a").values(is_active=False)
     )
-    assert await load_evidence(cache, "a", 3) == []
+    # Card retirement changes current account selection, not posted bank history.
+    assert (await load_evidence(cache, "a", 3))[0].version_id == current.version_id
+    assert (await load_evidence(cache, "a", 1))[0].version_id == historical.version_id
+
+
+async def test_retired_card_history_survives_replacement_until_bank_disconnect(cache):
+    old_source = await source_id_for_transaction(cache, "a", "bank-a", "tx")
+    await save(cache, evidence(old_source, currency_source="explicit"))
+    await save(
+        cache,
+        CardAccount(
+            id="card-a-new",
+            connection_id="bank-a",
+            plaid_account_id="account-a-new",
+            name="Replacement",
+        ),
+    )
+    cache.add(
+        Transaction(
+            id="tx-new",
+            plaid_transaction_id="provider-new",
+            card_account_id="card-a-new",
+            name="Sample",
+            amount_cents=1600,
+            posted_date=date(2026, 4, 10),
+        )
+    )
+    await cache.flush()
+    new_source = await source_id_for_transaction(cache, "a", "bank-a", "tx-new")
+    await save(
+        cache,
+        evidence(
+            new_source,
+            start=2,
+            card_id="card-a-new",
+            posted_date=date(2026, 4, 10),
+            amount_cents=1600,
+            currency_source="explicit",
+        ),
+    )
+    await cache.execute(
+        update(CardAccount).where(CardAccount.id == "card-a").values(is_active=False)
+    )
+
+    generation_one = await load_evidence(cache, "a", 1)
+    generation_two = await load_evidence(cache, "a", 2)
+    assert [
+        (row.source_id, row.card_id, row.amount_cents) for row in generation_one
+    ] == [(old_source, "card-a", 1200)]
+    assert [
+        (row.source_id, row.card_id, row.amount_cents) for row in generation_two
+    ] == [
+        (old_source, "card-a", 1200),
+        (new_source, "card-a-new", 1600),
+    ]
+    assert sum(row.amount_cents for row in generation_two) == 2800
+    assert await load_evidence(cache, "b", 2) == []
+
+    await cache.execute(
+        update(BankConnection)
+        .where(BankConnection.id == "bank-a")
+        .values(lifecycle_status="removed")
+    )
     assert await load_evidence(cache, "a", 1) == []
+    assert await load_evidence(cache, "a", 2) == []
 
 
 async def test_correction_can_change_cards_inside_the_same_connection(cache):
