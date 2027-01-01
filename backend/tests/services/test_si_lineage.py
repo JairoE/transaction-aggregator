@@ -81,14 +81,113 @@ def test_explicit_predecessor_can_bridge_changed_provider_id_but_key_cannot():
 def test_proven_replacement_keeps_identity_and_flags_corrected_money():
     old = prior("stable", ("removed",))
     candidate = prediction("new", ("replacement",))
-    for expected in (Money("USD", 2000), Money("CAD", 1200)):
+    for changed in (
+        replace(candidate, expected=Money("USD", 2000)),
+        replace(candidate, expected=Money("CAD", 1200)),
+        replace(candidate, kind=StreamKind.BILL),
+    ):
         (matched,) = match_streams(
-            (replace(candidate, expected=expected),),
+            (changed,),
             (old,),
             predecessors={"replacement": "removed"},
         )
         assert matched.stream_id == "stable"
         assert matched.conflicts == ("stable",)
+
+
+def test_real_settled_price_step_keeps_identity_without_lineage_conflict():
+    old_rows = [posting(f"old{month}", date(2026, month, 5)) for month in (1, 2, 3)]
+    all_rows = [
+        *old_rows,
+        posting("new4", date(2026, 4, 5), amount=1600),
+        posting("new5", date(2026, 5, 5), amount=1600),
+    ]
+    (old_prediction,) = detect(
+        group(old_rows, date(2026, 3, 10)), date(2026, 3, 10), DetectionConfig()
+    )
+    (new_prediction,) = detect(
+        group(all_rows, date(2026, 5, 10)), date(2026, 5, 10), DetectionConfig()
+    )
+    assert old_prediction.confidence is Confidence.HIGH
+    assert old_prediction.expected == Money("USD", 1200)
+    assert new_prediction.confidence is Confidence.HIGH
+    assert new_prediction.expected == Money("USD", 1600)
+    assert any(
+        reason.code == "price_step_sustained" for reason in new_prediction.reasons
+    )
+    (matched,) = match_streams(
+        (new_prediction,),
+        (
+            Prior(
+                "stable",
+                old_prediction.key,
+                frozenset(old_prediction.evidence_ids),
+                old_prediction.kind,
+                old_prediction.frequency,
+                old_prediction.expected,
+            ),
+        ),
+    )
+    assert matched.stream_id == "stable"
+    assert matched.conflicts == ()
+
+
+def test_real_corrected_price_without_retained_sources_needs_review():
+    old_rows = [posting(f"old{month}", date(2026, month, 5)) for month in (1, 2, 3)]
+    corrected_rows = [
+        posting(f"new{month}", date(2026, month, 5), amount=2000) for month in (1, 2, 3)
+    ]
+    (old_prediction,) = detect(
+        group(old_rows, date(2026, 3, 10)), date(2026, 3, 10), DetectionConfig()
+    )
+    (corrected_prediction,) = detect(
+        group(corrected_rows, date(2026, 3, 10)), date(2026, 3, 10), DetectionConfig()
+    )
+    (matched,) = match_streams(
+        (corrected_prediction,),
+        (
+            Prior(
+                "stable",
+                old_prediction.key,
+                frozenset(old_prediction.evidence_ids),
+                old_prediction.kind,
+                old_prediction.frequency,
+                old_prediction.expected,
+            ),
+        ),
+        predecessors={f"new{month}": f"old{month}" for month in (1, 2, 3)},
+    )
+    assert corrected_prediction.confidence is Confidence.HIGH
+    assert corrected_prediction.expected == Money("USD", 2000)
+    assert matched.stream_id == "stable"
+    assert matched.conflicts == ("stable",)
+
+
+def test_real_retained_source_price_correction_needs_review():
+    old_rows = [posting(f"id{month}", date(2026, month, 5)) for month in (1, 2, 3)]
+    corrected_rows = [replace(row, amount_cents=2000) for row in old_rows]
+    (old_prediction,) = detect(
+        group(old_rows, date(2026, 3, 10)), date(2026, 3, 10), DetectionConfig()
+    )
+    (corrected_prediction,) = detect(
+        group(corrected_rows, date(2026, 3, 10)), date(2026, 3, 10), DetectionConfig()
+    )
+    (matched,) = match_streams(
+        (corrected_prediction,),
+        (
+            Prior(
+                "stable",
+                old_prediction.key,
+                frozenset(old_prediction.evidence_ids),
+                old_prediction.kind,
+                old_prediction.frequency,
+                old_prediction.expected,
+            ),
+        ),
+    )
+    assert corrected_prediction.expected == Money("USD", 2000)
+    assert matched.stream_id == "stable"
+    assert matched.conflicts == ("stable",)
 
 
 def test_retained_source_flags_currency_cadence_and_merchant_contradictions():

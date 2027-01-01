@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from datetime import date, timedelta
 from typing import Mapping, Sequence
 
-from app.reporting.domain import Frequency, Money, StreamKind
+from app.reporting.domain import Confidence, Frequency, Money, StreamKind
 
 from .detection import Prediction
 from .cadence import slot_at
@@ -99,7 +99,16 @@ def _card_continuation(
 def _contradictory(
     prediction: Prediction, prior: Prior, merchant_key: MerchantKey | None
 ) -> bool:
-    """Keep a proven ID while requiring review of changed identity or money."""
+    """Keep a proven ID while reviewing unsupported identity or money changes."""
+    retained = bool(prior.evidence_ids.intersection(prediction.evidence_ids))
+    settled_price_step = (
+        retained
+        and bool(set(prediction.evidence_ids).difference(prior.evidence_ids))
+        and prediction.confidence is Confidence.HIGH
+        and any(reason.code == "price_step_sustained" for reason in prediction.reasons)
+    )
+    if not retained and prior.kind is not None and prediction.kind != prior.kind:
+        return True
     if (
         prior.frequency is not None
         and prediction.frequency is not None
@@ -107,9 +116,9 @@ def _contradictory(
     ):
         return True
     if prior.expected is not None and prediction.expected is not None:
-        if (
-            prior.expected.currency != prediction.expected.currency
-            or not compatible_price(prior.expected.cents, prediction.expected.cents)
+        if prior.expected.currency != prediction.expected.currency or (
+            not settled_price_step
+            and not compatible_price(prior.expected.cents, prediction.expected.cents)
         ):
             return True
     return (
