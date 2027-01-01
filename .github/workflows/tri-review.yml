@@ -21,7 +21,7 @@ jobs:
           ref: ${{ github.event.pull_request.head.sha }}
           persist-credentials: false
       - name: Run tri-review on this PR
-        uses: JairoE/tri-review@e5e4502bcb787963d72fcf506047ac1edacf554b # v1.3.0 + #60, #61 (main at #62)
+        uses: JairoE/tri-review@46b1dafa1caa4e15bb71362a064bd50147b60405 # v1.3.0 + #60, #61, #64, #66 (main at #66)
         with:
           pr-number: ${{ github.event.pull_request.number }}
           openai-api-key: ${{ secrets.OPENAI_API_KEY }}
