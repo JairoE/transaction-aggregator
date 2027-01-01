@@ -10,7 +10,7 @@ from __future__ import annotations
 from dataclasses import dataclass, replace
 from datetime import date
 
-from sqlalchemy import or_, select, update
+from sqlalchemy import and_, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models import BankConnection, CardAccount, new_id
@@ -24,10 +24,11 @@ from .decisions import (
     DecisionCommand,
     DecisionSettings,
     SplitPart,
+    SplitSourceResolutionCommand,
     next_settings,
 )
 from .detection import ALGORITHM_VERSION, DetectionConfig, Prediction, detect
-from .eligibility import to_evidence
+from .eligibility import eligible, to_evidence
 from .grouping import Candidate, compatible_price, group
 from .lineage import validate_lineage
 from .merchant import identify
@@ -1264,6 +1265,236 @@ async def _split(
             state.decision_version,
         )
         for target in targets
+    )
+
+
+async def apply_split_source_resolution(
+    session: AsyncSession,
+    owner_id: str,
+    command: SplitSourceResolutionCommand,
+) -> StreamVersion:
+    """Append one exact-version pin or exclusion while a split owner is dirty.
+
+    This is the sole decision writer allowed before reconciliation completes.
+    The caller commits the choice and runs the ordinary detector drain later.
+    """
+    if type(command) is not SplitSourceResolutionCommand:
+        raise TypeError("split source resolution command required")
+    state = await _locked_state(session, owner_id)
+    if (
+        state.generation != command.generation
+        or state.decision_version != command.decision_version
+        or state.processed_generation >= state.generation
+        or state.processed_date is None
+        or command.effective_date < state.processed_date
+        or state.algorithm_version != ALGORITHM_VERSION
+    ):
+        raise Conflict("owner split resolution version changed")
+    parent = await session.get(
+        Stream, (owner_id, command.split_parent_id), populate_existing=True
+    )
+    if parent is None:
+        raise NotFound("split parent unavailable")
+    if parent.version != command.split_parent_version or parent.status in (
+        "merged",
+        "canceled",
+    ):
+        raise Conflict("split parent version changed")
+    # A structural split has Lineage rows linked to its retained parent
+    # Decision. A source resolution has one Assignment and no new Lineage.
+    edges = (
+        await session.execute(
+            select(Lineage.parent_id, Lineage.child_id, Lineage.decision_version)
+            .join(
+                Decision,
+                and_(
+                    Decision.owner_id == Lineage.owner_id,
+                    Decision.version == Lineage.decision_version,
+                    Decision.stream_id == Lineage.parent_id,
+                    Decision.action == "split",
+                ),
+            )
+            .where(Lineage.owner_id == owner_id)
+        )
+    ).all()
+    families: dict[tuple[str, int], set[str]] = {}
+    for root_id, child_id, version in edges:
+        families.setdefault((root_id, version), {root_id}).add(child_id)
+    matching = [
+        members for (root_id, _), members in families.items() if root_id == parent.id
+    ]
+    if len(matching) != 1:
+        raise Conflict("split family is unavailable or ambiguous")
+    family = matching[0]
+    if any(
+        (root_id in family or child_id in family)
+        and (root_id != parent.id or child_id not in family)
+        for root_id, child_id, _ in edges
+    ):
+        raise Conflict("split family has intersecting lineage")
+    if command.disposition == "pin":
+        if command.target_stream_id not in family:
+            raise Conflict("target is outside split family")
+        target = await session.get(
+            Stream, (owner_id, command.target_stream_id), populate_existing=True
+        )
+        if target is None:
+            raise NotFound("split child unavailable")
+        if target.version != command.target_version or target.status in (
+            "merged",
+            "canceled",
+        ):
+            raise Conflict("split child version changed")
+    else:
+        target = parent
+    family_streams = (
+        await session.scalars(
+            select(Stream)
+            .where(Stream.owner_id == owner_id, Stream.id.in_(family))
+            .execution_options(populate_existing=True)
+        )
+    ).all()
+    if len(family_streams) != len(family) or any(
+        row.status in ("merged", "canceled") for row in family_streams
+    ):
+        raise Conflict("split family has retired child")
+    visible = await load_evidence(
+        session, owner_id, state.generation, decision_version=state.decision_version
+    )
+    selected = next(
+        (row for row in visible if row.version_id == command.evidence_version_id),
+        None,
+    )
+    if (
+        selected is None
+        or selected.valid_to is not None
+        or selected.posted_date > command.effective_date
+        or selected.amount_cents <= 0
+        or selected.currency_source not in ("explicit", "owner_confirmed")
+        or not is_supported_currency(selected.currency)
+        or len(eligible((to_evidence(selected),), command.effective_date).purchases)
+        != 1
+    ):
+        raise Conflict("current posted spend version unavailable")
+    source = await session.get(
+        Source, (owner_id, selected.source_id), populate_existing=True
+    )
+    bank = await session.scalar(
+        select(BankConnection)
+        .where(
+            BankConnection.owner_id == owner_id,
+            BankConnection.id == selected.connection_id,
+        )
+        .execution_options(populate_existing=True)
+    )
+    card = await session.get(CardAccount, selected.card_id, populate_existing=True)
+    if (
+        source is None
+        or source.connection_id != selected.connection_id
+        or source.card_id != selected.card_id
+        or bank is None
+        or bank.lifecycle_status != "active"
+        or card is None
+        or card.connection_id != selected.connection_id
+    ):
+        raise Conflict("split source provenance changed")
+    posted = tuple(
+        to_evidence(row) for row in visible if row.posted_date <= command.effective_date
+    )
+    predictions = detect(
+        group(posted, command.effective_date),
+        command.effective_date,
+        DetectionConfig(version=state.config_version or DetectionConfig().version),
+    )
+    candidate = [row for row in predictions if selected.source_id in row.evidence_ids]
+    assignments = (
+        await session.scalars(
+            select(Assignment)
+            .where(Assignment.owner_id == owner_id)
+            .order_by(Assignment.decision_version, Assignment.id)
+            .execution_options(populate_existing=True)
+        )
+    ).all()
+    latest = {row.source_id: row for row in assignments}
+    memberships = (
+        await session.scalars(
+            select(Membership)
+            .where(
+                Membership.owner_id == owner_id,
+                Membership.valid_from <= state.processed_generation,
+                or_(
+                    Membership.valid_to.is_(None),
+                    state.processed_generation < Membership.valid_to,
+                ),
+            )
+            .execution_options(populate_existing=True)
+        )
+    ).all()
+    prior_family_sources = {
+        row.source_id for row in memberships if row.stream_id in family
+    }
+    last_selected_membership = await session.scalar(
+        select(Membership)
+        .where(
+            Membership.owner_id == owner_id,
+            Membership.source_id == selected.source_id,
+            Membership.valid_from <= state.processed_generation,
+        )
+        .order_by(Membership.valid_from.desc())
+        .limit(1)
+        .execution_options(populate_existing=True)
+    )
+    returning_family_source = (
+        last_selected_membership is not None
+        and last_selected_membership.stream_id in family
+        and last_selected_membership.valid_to is not None
+        and last_selected_membership.valid_to <= state.processed_generation
+    )
+    if (
+        last_selected_membership is not None
+        and last_selected_membership.stream_id not in family
+    ):
+        raise Conflict("source is outside the current split family")
+    if len(candidate) != 1 or not (
+        set(candidate[0].evidence_ids) & prior_family_sources or returning_family_source
+    ):
+        raise Conflict("source is outside the current split candidate")
+    previous = latest.get(selected.source_id)
+    if previous is not None:
+        if previous.action == command.disposition and previous.stream_id == target.id:
+            raise Conflict("split source choice already recorded")
+        if command.disposition == "pin" or previous.stream_id not in family:
+            raise Conflict("split source has another owner choice")
+    settings = await latest_settings(session, owner_id, target.id)
+    updated = replace(
+        settings,
+        version=state.decision_version + 1,
+        effective_date=command.effective_date,
+    )
+    async with session.begin_nested():
+        session.add(_record(owner_id, "split", updated))
+        await session.flush()
+        session.add(
+            Assignment(
+                owner_id=owner_id,
+                source_id=selected.source_id,
+                stream_id=target.id,
+                decision_version=updated.version,
+                action=command.disposition,
+            )
+        )
+        target.version += 1
+        target.next_date = None
+        target.expected_cents = None
+        target.expected_currency = None
+        state.decision_version = updated.version
+        await session.flush()
+    return StreamVersion(
+        target.id,
+        target.version,
+        target.status,
+        target.prediction_key,
+        state.decision_version,
     )
 
 
