@@ -643,6 +643,40 @@ def _same_versioned_facts(current: EvidenceRow, baseline: EvidenceRow) -> bool:
     )
 
 
+def _unrelated_review_changes(
+    members: set[str],
+    baseline: dict[str, EvidenceRow],
+    current: dict[str, EvidenceRow],
+) -> bool:
+    """Allow owner changes outside a review only when their payees are distinct."""
+    changed = {
+        source
+        for source in (baseline.keys() | current.keys()) - members
+        if source not in baseline
+        or source not in current
+        or not _same_versioned_facts(current[source], baseline[source])
+    }
+    if not changed:
+        return True
+    reviewed = [identify(_evidence(baseline[source])) for source in members]
+    if any(merchant is None for merchant in reviewed):
+        return False
+    for source in changed:
+        for row in (baseline.get(source), current.get(source)):
+            if row is None:
+                continue
+            merchant = identify(_evidence(row))
+            if merchant is None or any(
+                merchant.key == original.key
+                or (merchant.entity_id and merchant.entity_id == original.entity_id)
+                or (merchant.name and merchant.name == original.name)
+                for original in reviewed
+                if original is not None
+            ):
+                return False
+    return True
+
+
 def _members_at(
     memberships: Sequence[Membership], stream_id: str, generation: int
 ) -> set[str]:
@@ -892,12 +926,14 @@ async def _one_currency_review_pins(
             decision_version=first_review_version,
         )
         baseline = {row.source_id: row for row in before if row.posted_date <= as_of}
-        if baseline.keys() != current.keys() or any(
+        if not members <= baseline.keys() or any(
             baseline.get(version.source_id) is None
             or baseline[version.source_id].version_id != version.id
             for version in versions
             if version.id in first_approved_ids
         ):
+            continue
+        if not _unrelated_review_changes(members, baseline, current):
             continue
         if any(
             row.version_id != baseline[source].version_id
@@ -921,7 +957,8 @@ async def _one_currency_review_pins(
                     == ("USD", "owner_confirmed")
                 )
             )
-            for source, row in current.items()
+            for source in members
+            for row in (current[source],)
         ):
             continue
         original = detect(

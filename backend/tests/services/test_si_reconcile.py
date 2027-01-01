@@ -39,6 +39,7 @@ from app.subscriptions.reconcile import (
     Conflict,
     Link,
     StreamVersion,
+    _one_currency_review_pins,
     _reason_json,
     apply_decision,
     reconcile,
@@ -1526,6 +1527,117 @@ async def test_null_legacy_orphan_keeps_review_stream_until_exact_version_approv
         assert await load_evidence(session, "a", 2, decision_version=2) == []
 
 
+@pytest.mark.parametrize(
+    ("legacy_currency", "persisted_algorithm"),
+    [(None, None), ("USD", "2")],
+)
+async def test_unrelated_new_merchant_preserves_partial_review_identity(
+    sample, database, legacy_currency, persisted_algorithm
+):
+    for month in (1, 2, 3):
+        await add_charge(
+            sample,
+            f"review-{month}",
+            date(2026, month, 5),
+            currency=legacy_currency,
+            currency_source="legacy_unknown",
+        )
+    (original_prediction,) = await detected(sample, 1)
+    if persisted_algorithm is not None:
+        original_prediction = replace(
+            original_prediction, algorithm_version=persisted_algorithm
+        )
+    (created,) = await reconcile(sample, "a", 1, DAY, (original_prediction,))
+    await sample.commit()
+
+    async with database.session() as session:
+        await apply_decision(
+            session,
+            "a",
+            DecisionCommand(
+                created.id,
+                created.version,
+                0,
+                1,
+                "confirm_currency",
+                DAY,
+                evidence_version_ids=("version-review-1",),
+                currency="USD",
+            ),
+        )
+        await session.commit()
+
+    async with database.session() as session:
+        await add_charge(
+            session,
+            "other-new",
+            date(2026, 3, 7),
+            merchant="Other",
+            merchant_id="entity-other",
+            start=2,
+        )
+        state = await session.scalar(select(State).where(State.owner_id == "a"))
+        assert state is not None
+        state.generation = 2
+        await session.commit()
+
+    async with database.session() as session:
+        candidates = await detected(session, 2)
+        assert len(candidates) == 3
+        await reconcile(session, "a", 2, DAY, candidates)
+        members = (
+            await session.scalars(
+                select(Membership).where(
+                    Membership.owner_id == "a", Membership.valid_to.is_(None)
+                )
+            )
+        ).all()
+        assert {row.source_id for row in members if row.stream_id == created.id} == {
+            "review-1",
+            "review-2",
+            "review-3",
+        }
+        assert (
+            len({row.stream_id for row in members if row.source_id == "other-new"}) == 1
+        )
+        assert all(
+            row.stream_id != created.id
+            for row in members
+            if row.source_id == "other-new"
+        )
+        review = await session.get(Stream, ("a", created.id))
+        assert review is not None and review.expected_cents is None
+        assert review.next_date is None
+        await session.commit()
+
+    async with database.session() as session:
+        review = await session.get(Stream, ("a", created.id))
+        assert review is not None
+        await apply_decision(
+            session,
+            "a",
+            DecisionCommand(
+                created.id,
+                review.version,
+                1,
+                2,
+                "confirm_currency",
+                DAY,
+                evidence_version_ids=("version-review-2", "version-review-3"),
+                currency="USD",
+            ),
+        )
+        await session.commit()
+
+    async with database.session() as session:
+        await reconcile(session, "a", 2, DAY, await detected(session, 2))
+        review = await session.get(Stream, ("a", created.id))
+        assert review is not None and review.expected_cents == 1200
+        assert review.next_date == date(2026, 4, 5)
+        assert await session.scalar(select(func.count()).select_from(Membership)) == 4
+        assert await session.scalar(select(func.count()).select_from(Decision)) == 2
+
+
 @pytest.mark.parametrize("legacy_currency", [None, "USD"])
 @pytest.mark.parametrize("config_version", ["1", "custom"])
 async def test_partial_legacy_approval_keeps_exact_review_membership(
@@ -2059,6 +2171,38 @@ async def test_partial_currency_review_does_not_follow_changed_bank_facts(
         assert changed.currency == legacy_currency
         as_of = DAY if change != "new_source" else date(2026, 4, 10)
         predictions = await detected(session, 2, as_of)
+        review_streams = (
+            await session.scalars(select(Stream).where(Stream.owner_id == "a"))
+        ).all()
+        review_memberships = (
+            await session.scalars(select(Membership).where(Membership.owner_id == "a"))
+        ).all()
+        review_decisions = (
+            await session.scalars(select(Decision).where(Decision.owner_id == "a"))
+        ).all()
+        current_rows = {
+            row.source_id: row
+            for row in await load_evidence(session, "a", 2, decision_version=1)
+            if row.posted_date <= as_of
+        }
+        assert (
+            await _one_currency_review_pins(
+                session,
+                "a",
+                state,
+                review_streams,
+                review_memberships,
+                review_decisions,
+                created.id,
+                {1},
+                current_rows,
+                predictions,
+                {},
+                set(),
+                as_of,
+            )
+            == {}
+        )
         await reconcile(session, "a", 2, as_of, predictions)
         streams = (
             await session.scalars(select(Stream).where(Stream.owner_id == "a"))
