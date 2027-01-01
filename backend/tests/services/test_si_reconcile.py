@@ -34,7 +34,15 @@ from app.subscriptions.models import (
     State,
     Stream,
 )
-from app.subscriptions.reconcile import Conflict, Link, _reason_json, reconcile, resolve
+from app.subscriptions.reconcile import (
+    Conflict,
+    Link,
+    StreamVersion,
+    _reason_json,
+    apply_decision,
+    reconcile,
+    resolve,
+)
 from app.subscriptions.store import load_evidence
 from tests.services.test_si_cadence import posting
 
@@ -1273,13 +1281,15 @@ async def add_charge(
     start=1,
     card_id="card-a",
     currency_source="explicit",
+    merchant="Studio",
+    merchant_id="entity-studio",
 ):
     session.add(
         Transaction(
             id="tx-" + source_id,
             plaid_transaction_id="provider-" + source_id,
             card_account_id=card_id,
-            name="Studio",
+            name=merchant,
             posted_date=day,
             amount_cents=amount,
             currency_code="USD",
@@ -1308,9 +1318,9 @@ async def add_charge(
             amount_cents=amount,
             currency="USD",
             currency_source=currency_source,
-            merchant_id="entity-studio",
-            merchant="Studio",
-            descriptor="Studio",
+            merchant_id=merchant_id,
+            merchant=merchant,
+            descriptor=merchant,
             observed_at=OBSERVED,
             valid_from=start,
         )
@@ -2211,6 +2221,295 @@ async def test_legacy_confirmed_row_does_not_authorize_forward_money(sample):
     assert stream.next_date is None
     assert stream.expected_cents is None
     assert await sample.scalar(select(func.count()).select_from(Decision)) == 1
+
+
+async def test_migrated_public_decision_round_trip_restores_only_verified_forecast(
+    sample, database
+):
+    await seed_track(sample)
+    (candidate,) = await detected(sample, 1)
+    (initial,) = await reconcile(sample, "a", 1, DAY, (candidate,))
+    assert initial.status == "active"
+    await sample.commit()
+
+    async with database.session() as session:
+        (chosen,) = await apply_decision(
+            session,
+            "a",
+            DecisionCommand(initial.id, initial.version, 0, 1, "confirm", DAY),
+        )
+        assert type(chosen) is StreamVersion
+        assert chosen.decision_version == 1 and chosen.version == initial.version + 1
+        stream = await session.get(Stream, ("a", initial.id))
+        assert stream.next_date is None and stream.expected_cents is None
+        await session.commit()
+
+    async with database.session() as session:
+        (confirmed,) = await reconcile(session, "a", 1, DAY, (candidate,))
+        stream = await session.get(Stream, ("a", initial.id))
+        assert confirmed.id == initial.id and stream.next_date == date(2026, 4, 5)
+        assert stream.expected_cents == 1200 and stream.expected_currency == "USD"
+        saved = await session.scalar(select(Decision).where(Decision.owner_id == "a"))
+        assert saved.confirmed_frequency == "monthly"
+        assert saved.confirmed_currency == "USD"
+        assert saved.confirmed_anchor == date(2026, 1, 5)
+        assert not saved.cadence_confirmation_pending
+        (edited,) = await apply_decision(
+            session,
+            "a",
+            DecisionCommand(
+                initial.id,
+                confirmed.version,
+                1,
+                1,
+                "edit",
+                DAY,
+                expected=Money("USD", 2000),
+            ),
+        )
+        assert edited.decision_version == 2
+        assert stream.next_date is None and stream.expected_cents is None
+        await session.commit()
+
+    async with database.session() as session:
+        (overridden,) = await reconcile(session, "a", 1, DAY, (candidate,))
+        stream = await session.get(Stream, ("a", initial.id))
+        assert stream.next_date == date(2026, 4, 5)
+        assert stream.expected_cents == 2000 and stream.expected_currency == "USD"
+        assert await reconcile(session, "a", 1, DAY, (candidate,)) == (overridden,)
+        assert await session.scalar(select(func.count()).select_from(Decision)) == 2
+        other = await session.scalar(select(State).where(State.owner_id == "b"))
+        assert other.decision_version == 0
+
+
+async def test_migrated_two_stream_choices_keep_one_owner_decision_clock(
+    sample, database
+):
+    await seed_track(sample)
+    for month in (1, 2, 3):
+        await add_charge(
+            sample,
+            f"other-{month}",
+            date(2026, month, 7),
+            amount=1800,
+            merchant="Other merchant",
+            merchant_id="entity-other",
+        )
+    candidates = await detected(sample, 1)
+    assert len(candidates) == 2
+    versions = await reconcile(sample, "a", 1, DAY, candidates)
+    assert len(versions) == 2 and {item.status for item in versions} == {"active"}
+    await sample.commit()
+
+    first, second = versions
+    for stream_id, expected_owner_version in (
+        (first.id, 1),
+        (second.id, 2),
+        (first.id, 3),
+    ):
+        async with database.session() as session:
+            row = await session.get(Stream, ("a", stream_id))
+            (written,) = await apply_decision(
+                session,
+                "a",
+                DecisionCommand(
+                    stream_id,
+                    row.version,
+                    expected_owner_version - 1,
+                    1,
+                    "edit",
+                    DAY,
+                    name=f"Choice {expected_owner_version}",
+                ),
+            )
+            assert written.decision_version == expected_owner_version
+            await session.commit()
+
+    async with database.session() as session:
+        state = await session.scalar(select(State).where(State.owner_id == "a"))
+        stream = await session.get(Stream, ("a", second.id))
+        assert state.decision_version == 3
+        with pytest.raises(Conflict):
+            await apply_decision(
+                session,
+                "a",
+                DecisionCommand(second.id, stream.version, 2, 1, "edit", DAY),
+            )
+        await session.commit()
+
+    async with database.session() as session:
+        rows = (
+            await session.scalars(
+                select(Decision)
+                .where(Decision.owner_id == "a")
+                .order_by(Decision.version)
+            )
+        ).all()
+        assert [(row.version, row.stream_id) for row in rows] == [
+            (1, first.id),
+            (2, second.id),
+            (3, first.id),
+        ]
+        assert (await session.get(Stream, ("a", second.id))).version == stream.version
+        other = await session.scalar(select(State).where(State.owner_id == "b"))
+        assert other.decision_version == 0
+
+
+@pytest.mark.parametrize(("currency", "posting_day"), [("CAD", 5), ("USD", 10)])
+async def test_migrated_corrected_sources_cannot_inherit_prior_confirmation(
+    sample, database, currency, posting_day
+):
+    await seed_track(sample)
+    (original,) = await detected(sample, 1)
+    (current,) = await reconcile(sample, "a", 1, DAY, (original,))
+    await sample.commit()
+    async with database.session() as session:
+        await apply_decision(
+            session,
+            "a",
+            DecisionCommand(current.id, current.version, 0, 1, "confirm", DAY),
+        )
+        await session.commit()
+    async with database.session() as session:
+        (current,) = await reconcile(session, "a", 1, DAY, (original,))
+        stream = await session.get(Stream, ("a", current.id))
+        assert stream.next_date is not None
+        await session.commit()
+    stream_id = current.id
+
+    async with database.session() as session:
+        for month in (1, 2, 3):
+            source_id = f"s{month}"
+            old = await session.get(EvidenceVersion, ("a", f"version-{source_id}"))
+            old.valid_to = 2
+            transaction = await session.get(Transaction, f"tx-{source_id}")
+            transaction.posted_date = date(2026, month, posting_day)
+            transaction.currency_code = currency
+        await session.flush()
+        for month in (1, 2, 3):
+            source_id = f"s{month}"
+            session.add(
+                EvidenceVersion(
+                    owner_id="a",
+                    id=f"corrected-{source_id}",
+                    source_id=source_id,
+                    connection_id="bank-a",
+                    card_id="card-a",
+                    institution_id="institution",
+                    posted_date=date(2026, month, posting_day),
+                    amount_cents=1200,
+                    currency=currency,
+                    currency_source="explicit",
+                    merchant_id="entity-studio",
+                    merchant="Studio",
+                    descriptor="Studio",
+                    observed_at=OBSERVED,
+                    valid_from=2,
+                )
+            )
+        state = await session.scalar(select(State).where(State.owner_id == "a"))
+        state.generation = 2
+        await session.commit()
+
+    async with database.session() as session:
+        (corrected,) = await detected(session, 2)
+        assert corrected.evidence_ids == original.evidence_ids
+        (current,) = await reconcile(session, "a", 2, DAY, (corrected,))
+        stream = await session.get(Stream, ("a", current.id))
+        assert current.id == stream_id
+        assert stream.next_date is None
+        assert await session.scalar(select(func.count()).select_from(Decision)) == 1
+        choice = await session.scalar(select(Decision).where(Decision.owner_id == "a"))
+        assert choice.confirmed_currency == "USD"
+        assert choice.confirmed_anchor == date(2026, 1, 5)
+
+
+async def test_migrated_public_decision_cadence_and_dispositions(sample, database):
+    await seed_track(sample)
+    (candidate,) = await detected(sample, 1)
+    (current,) = await reconcile(sample, "a", 1, DAY, (candidate,))
+    await sample.commit()
+
+    async with database.session() as session:
+        (current,) = await apply_decision(
+            session,
+            "a",
+            DecisionCommand(current.id, current.version, 0, 1, "confirm", DAY),
+        )
+        await session.commit()
+    async with database.session() as session:
+        (current,) = await reconcile(session, "a", 1, DAY, (candidate,))
+        (current,) = await apply_decision(
+            session,
+            "a",
+            DecisionCommand(
+                current.id,
+                current.version,
+                1,
+                1,
+                "edit",
+                DAY,
+                frequency=Frequency.WEEKLY,
+            ),
+        )
+        await session.commit()
+
+    async with database.session() as session:
+        (current,) = await reconcile(session, "a", 1, DAY, (candidate,))
+        stream = await session.get(Stream, ("a", current.id))
+        assert stream.next_date is None
+        latest = await session.scalar(
+            select(Decision)
+            .where(Decision.owner_id == "a")
+            .order_by(Decision.version.desc())
+        )
+        assert latest.cadence_confirmation_pending
+        assert latest.confirmed_frequency == "monthly"
+        (current,) = await apply_decision(
+            session,
+            "a",
+            DecisionCommand(current.id, current.version, 2, 1, "confirm", DAY),
+        )
+        await session.commit()
+
+    async with database.session() as session:
+        (current,) = await reconcile(session, "a", 1, DAY, (candidate,))
+        stream = await session.get(Stream, ("a", current.id))
+        assert stream.next_date is not None and stream.expected_cents == 1200
+        for action in ("dismiss", "restore", "cancel"):
+            (written,) = await apply_decision(
+                session,
+                "a",
+                DecisionCommand(
+                    current.id,
+                    current.version,
+                    current.decision_version,
+                    1,
+                    action,
+                    DAY,
+                ),
+            )
+            assert written.version == current.version + 1
+            assert stream.next_date is None
+            (current,) = await reconcile(session, "a", 1, DAY, (candidate,))
+            if action == "dismiss":
+                assert stream.next_date is None
+            elif action == "restore":
+                assert stream.next_date is not None
+            else:
+                assert stream.status == "canceled" and stream.next_date is None
+        with pytest.raises(Conflict):
+            await apply_decision(
+                session,
+                "a",
+                DecisionCommand(current.id, current.version - 1, 6, 1, "edit", DAY),
+            )
+        await session.commit()
+
+    async with database.session() as session:
+        assert await session.scalar(select(func.count()).select_from(Decision)) == 6
+        other = await session.scalar(select(State).where(State.owner_id == "b"))
+        assert other.decision_version == 0
 
 
 async def test_future_decision_does_not_hide_prior_effective_disposition(sample):

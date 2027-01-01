@@ -301,6 +301,13 @@ class Decision(_Owned, Base):
     confirmed: Mapped[bool] = mapped_column(server_default="0")
     dismissed: Mapped[bool] = mapped_column(server_default="0")
     canceled_on: Mapped[date | None]
+    # Confirmation is an evidence-bound choice. A legacy bare confirmed flag
+    # still recognizes posted history, but its null provenance proves no
+    # forward cadence, currency or phase.
+    cadence_confirmation_pending: Mapped[bool] = mapped_column(server_default="0")
+    confirmed_frequency: Mapped[str | None]
+    confirmed_currency: Mapped[str | None]
+    confirmed_anchor: Mapped[date | None]
 
 
 class Lineage(_Owned, Base):
