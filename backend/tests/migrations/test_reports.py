@@ -39,7 +39,8 @@ def test_populated_0012_round_trip(tmp_path, monkeypatch):
     url = f"sqlite+pysqlite:///{path}"
     config = alembic_config(url)
     scripts = ScriptDirectory.from_config(config)
-    assert scripts.get_heads() == ["0013"]
+    assert scripts.get_heads() == ["0014"]
+    assert scripts.get_revision("0014").down_revision == "0013"
     assert scripts.get_revision("0013").down_revision == "0012"
     command.upgrade(config, "0012")
     engine = create_engine(url)
