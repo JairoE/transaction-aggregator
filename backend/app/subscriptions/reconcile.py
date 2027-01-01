@@ -166,6 +166,7 @@ def resolve(
             prediction
             and choice
             and choice.confirmed
+            and not choice.cadence_confirmation_pending
             and choice.frequency
             and choice.frequency != prediction.frequency
             and not aligned
@@ -247,7 +248,12 @@ def resolve(
             and link.last_posted is not None
             and status not in (Lifecycle.DISMISSED, Lifecycle.MERGED)
         )
-        included = bool(historical and status is Lifecycle.ACTIVE and aligned)
+        included = bool(
+            historical
+            and status is Lifecycle.ACTIVE
+            and aligned
+            and not (choice and choice.cadence_confirmation_pending)
+        )
         next_date = None
         if included and prediction and frequency:
             if frequency == prediction.frequency:

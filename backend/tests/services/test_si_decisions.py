@@ -68,6 +68,42 @@ def test_rename_and_amount_override_do_not_confirm_or_change_posted_evidence():
         )
 
 
+def test_cadence_edit_requires_fresh_confirmation_without_losing_classification():
+    p = prediction(StreamKind.BILL)
+    confirmed = next_settings(DecisionSettings("stream"), command("confirm"), p)
+    renamed = next_settings(
+        confirmed,
+        command("edit", decision_version=confirmed.version, name="My bill"),
+        p,
+    )
+    unchanged = next_settings(
+        renamed,
+        command("edit", decision_version=renamed.version, frequency=Frequency.MONTHLY),
+        p,
+    )
+    assert renamed.confirmed and not renamed.cadence_confirmation_pending
+    assert unchanged.confirmed and not unchanged.cadence_confirmation_pending
+
+    changed = next_settings(
+        unchanged,
+        command("edit", decision_version=unchanged.version, frequency=Frequency.WEEKLY),
+        p,
+    )
+    assert changed.confirmed and changed.cadence_confirmation_pending
+    still_pending = next_settings(
+        changed,
+        command("edit", decision_version=changed.version, name="Updated bill"),
+        p,
+    )
+    assert still_pending.confirmed and still_pending.cadence_confirmation_pending
+    reconfirmed = next_settings(
+        still_pending,
+        command("confirm", decision_version=still_pending.version),
+        p,
+    )
+    assert reconfirmed.confirmed and not reconfirmed.cadence_confirmation_pending
+
+
 def test_dismiss_restore_and_cancel_preserve_previous_corrections():
     original = DecisionSettings(
         "stream", name="Manual", expected=Money("USD", 1800), confirmed=True

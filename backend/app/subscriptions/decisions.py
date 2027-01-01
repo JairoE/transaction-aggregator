@@ -93,6 +93,9 @@ class DecisionSettings:
     confirmed: bool = False
     dismissed: bool = False
     canceled_on: date | None = None
+    # Keep classification confirmation for posted history while a conflicting
+    # cadence edit waits for its own explicit forecast confirmation.
+    cadence_confirmation_pending: bool = False
 
 
 def next_settings(
@@ -113,7 +116,12 @@ def next_settings(
             raise ValueError("confirmation needs usable cadence, anchor and amount")
         if prediction and prediction.kind.value in ("transfer", "card_payment"):
             raise ValueError("non-spend evidence cannot be confirmed as spend")
-        result = replace(current, confirmed=True, dismissed=False)
+        result = replace(
+            current,
+            confirmed=True,
+            dismissed=False,
+            cadence_confirmation_pending=False,
+        )
     elif command.action == "dismiss":
         result = replace(current, dismissed=True)
     elif command.action == "restore":
@@ -121,6 +129,9 @@ def next_settings(
     elif command.action == "cancel":
         result = replace(current, canceled_on=command.effective_date)
     elif command.action == "edit":
+        previous_frequency = current.frequency or (
+            prediction.frequency if prediction else None
+        )
         name = current.name
         if command.name is not UNSET:
             if command.name is not None:
@@ -132,6 +143,10 @@ def next_settings(
         frequency = current.frequency
         if command.frequency is not UNSET:
             frequency = Frequency(command.frequency) if command.frequency else None
+        chosen_frequency = frequency or (prediction.frequency if prediction else None)
+        cadence_confirmation_pending = current.cadence_confirmation_pending or bool(
+            current.confirmed and chosen_frequency != previous_frequency
+        )
         expected = current.expected
         if command.expected is not UNSET:
             expected = command.expected
@@ -144,7 +159,13 @@ def next_settings(
                 and expected.currency != prediction.expected.currency
             ):
                 raise ValueError("amount override currency mismatch")
-        result = replace(current, name=name, frequency=frequency, expected=expected)
+        result = replace(
+            current,
+            name=name,
+            frequency=frequency,
+            expected=expected,
+            cadence_confirmation_pending=cadence_confirmation_pending,
+        )
     else:
         # Merge, split and currency review update persistence separately, but
         # still append the full settings at the same decision version.

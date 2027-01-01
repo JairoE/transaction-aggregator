@@ -347,3 +347,100 @@ def test_unconfirmed_cadence_edit_counts_covered_slots_on_chosen_frequency():
     assert resolved.historically_recognized
     assert not resolved.included
     assert resolved.next_date is None
+
+
+def test_confirmed_monthly_then_weekly_edit_needs_fresh_confirmation():
+    as_of = date(2026, 3, 10)
+    rows = tuple(
+        posting(month, date(2026, number, 5))
+        for number, month in enumerate(("jan", "feb", "mar"), start=1)
+    )
+    (detected,) = detect(group(rows, as_of), as_of, DetectionConfig())
+    assert detected.confidence is Confidence.HIGH
+    assert detected.frequency is Frequency.MONTHLY
+    stream = Link(
+        "stable", detected.key, detected.evidence_ids, date(2026, 3, 5), as_of
+    )
+
+    confirmed_monthly = next_settings(
+        DecisionSettings("stable"),
+        DecisionCommand("stable", 0, 0, 1, "confirm", date(2026, 3, 8)),
+        detected,
+    )
+    edited_weekly = next_settings(
+        confirmed_monthly,
+        DecisionCommand(
+            "stable",
+            0,
+            confirmed_monthly.version,
+            1,
+            "edit",
+            date(2026, 3, 9),
+            frequency=Frequency.WEEKLY,
+        ),
+        detected,
+    )
+    (pending,) = resolve((detected,), (edited_weekly,), (stream,), as_of)
+    assert edited_weekly.confirmed and edited_weekly.cadence_confirmation_pending
+    assert pending.lifecycle is Lifecycle.UNSUPPORTED
+    assert pending.historically_recognized
+    assert not pending.included and pending.next_date is None
+
+    confirmed_weekly = next_settings(
+        edited_weekly,
+        DecisionCommand("stable", 0, edited_weekly.version, 1, "confirm", as_of),
+        detected,
+    )
+    (accepted,) = resolve((detected,), (confirmed_weekly,), (stream,), as_of)
+    assert accepted.lifecycle is Lifecycle.ACTIVE
+    assert accepted.historically_recognized and accepted.included
+    assert accepted.next_date == date(2026, 3, 16)
+    (missed,) = resolve(
+        (detected,),
+        (confirmed_weekly,),
+        (replace(stream, covered_through=date(2026, 3, 25)),),
+        date(2026, 3, 25),
+    )
+    assert missed.lifecycle is Lifecycle.POSSIBLY_CANCELED
+    assert missed.historically_recognized
+    assert not missed.included and missed.next_date is None
+
+
+def test_probable_bill_cadence_edit_keeps_posted_history_without_forecast():
+    as_of = date(2026, 3, 10)
+    bill = prediction(confidence=Confidence.PROBABLE, kind=StreamKind.BILL)
+    confirmed = next_settings(
+        DecisionSettings("stable"),
+        DecisionCommand("stable", 0, 0, 1, "confirm", date(2026, 3, 8)),
+        bill,
+    )
+    edited = next_settings(
+        confirmed,
+        DecisionCommand(
+            "stable",
+            0,
+            confirmed.version,
+            1,
+            "edit",
+            date(2026, 3, 9),
+            frequency=Frequency.WEEKLY,
+        ),
+        bill,
+    )
+    (pending,) = resolve((bill,), (edited,), (link(),), as_of)
+    assert pending.historically_recognized
+    assert not pending.included and pending.next_date is None
+    (aligned_pending,) = resolve(
+        (bill,), (edited,), (link(last_posted=date(2026, 3, 2)),), as_of
+    )
+    assert aligned_pending.lifecycle is Lifecycle.ACTIVE
+    assert aligned_pending.historically_recognized
+    assert not aligned_pending.included and aligned_pending.next_date is None
+    confirmed_weekly = next_settings(
+        edited,
+        DecisionCommand("stable", 0, edited.version, 1, "confirm", as_of),
+        bill,
+    )
+    (accepted,) = resolve((bill,), (confirmed_weekly,), (link(),), as_of)
+    assert accepted.historically_recognized and accepted.included
+    assert accepted.next_date == date(2026, 3, 16)
