@@ -1779,7 +1779,7 @@ _CORRECTION_FACTS = (
     "predecessor_id",
 )
 _DUPLICATE_CHOICE_FACTS = tuple(
-    field for field in _CORRECTION_FACTS if field != "descriptor"
+    field for field in _CORRECTION_FACTS if field not in ("descriptor", "category")
 )
 
 
@@ -2114,8 +2114,8 @@ async def apply_released_correction(
         ):
             raise Conflict("released correction raw group has unrelated sources")
         # A renewed duplicate exclusion keeps the original structural merge's
-        # bank facts. A changed descriptor can be explicitly excluded when the
-        # merchant, provenance, amount and canonical slot still prove a duplicate.
+        # bank facts. Changed descriptor or eligible category can be explicitly
+        # excluded when merchant, provenance, amount and slot prove a duplicate.
         # Unchosen excluded siblings remain bound to their original facts, or
         # to the complete facts of a later processed owner exclusion.
         retired_closes = [

@@ -431,12 +431,25 @@ async def test_singleton_release_can_restore_duplicate_among_excluded_siblings(
         assert survivor.expected_cents == 1200 and review.expected_cents is None
 
 
+@pytest.mark.parametrize(
+    ("descriptor", "evidence_overrides"),
+    [
+        ("STREAMLY PREMIUM", None),
+        (None, {"category": "entertainment"}),
+    ],
+)
 @pytest.mark.asyncio
-async def test_descriptor_only_restored_duplicate_has_exact_owner_recovery(
-    database,
+async def test_restored_duplicate_metadata_correction_has_exact_owner_recovery(
+    database, descriptor, evidence_overrides
 ) -> None:
     review_id = await _released_review(database, confirmed=True)
-    await _change_released(database, "Streamly", 1200, descriptor="STREAMLY PREMIUM")
+    await _change_released(
+        database,
+        "Streamly",
+        1200,
+        descriptor=descriptor,
+        evidence_overrides=evidence_overrides,
+    )
     with pytest.raises(Conflict, match="released source evidence changed"):
         await _drain(database, 4, 3)
     async with database.session() as session:
@@ -504,6 +517,28 @@ async def test_descriptor_only_restored_duplicate_has_exact_owner_recovery(
         assert (state.processed_generation, state.decision_version) == (4, 4)
         assert survivor.expected_cents == 1200 and review.expected_cents is None
         assert await _counts(session) == counts
+
+
+@pytest.mark.asyncio
+async def test_restored_duplicate_nonspend_category_cannot_be_excluded_again(
+    database,
+) -> None:
+    review_id = await _released_review(database, confirmed=True)
+    await _change_released(
+        database, "Streamly", 1200, evidence_overrides={"category": "transfer"}
+    )
+    async with database.session() as session:
+        before = await _counts(session)
+        with pytest.raises(Conflict, match="requires supported posted spend"):
+            await apply_released_correction(
+                session, "owner", await _command(session, review_id, "keep_duplicate")
+            )
+        await session.commit()
+    async with database.session() as session:
+        state = await session.get(State, ("owner", "state"))
+        assert state is not None
+        assert (state.processed_generation, state.decision_version) == (3, 3)
+        assert await _counts(session) == before
 
 
 @pytest.mark.parametrize(
@@ -628,9 +663,13 @@ async def test_descriptor_choice_rejects_new_source_in_raw_duplicate_group(
         (("b-1", "b-2"), ("b-1",), False),
     ],
 )
+@pytest.mark.parametrize(
+    ("later_descriptor", "later_category"),
+    [("STREAMLY PLUS", None), (None, "entertainment")],
+)
 @pytest.mark.asyncio
-async def test_renewed_duplicate_rejects_later_unreviewed_descriptor_change(
-    database, changed, selected, recover
+async def test_renewed_duplicate_rejects_later_unreviewed_metadata_change(
+    database, changed, selected, recover, later_descriptor, later_category
 ) -> None:
     review_id = await _released_review(database, confirmed=True)
     await _change_released(database, "Streamly", 1200, descriptor="STREAMLY PREMIUM")
@@ -659,8 +698,8 @@ async def test_renewed_duplicate_rejects_later_unreviewed_descriptor_change(
                     currency=old.currency,
                     currency_source=old.currency_source,
                     merchant=old.merchant,
-                    descriptor="STREAMLY PLUS",
-                    category=old.category,
+                    descriptor=later_descriptor or old.descriptor,
+                    category=later_category or old.category,
                     observed_at=OBSERVED + timedelta(days=2),
                 )
             )
