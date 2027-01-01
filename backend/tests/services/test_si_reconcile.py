@@ -1718,6 +1718,39 @@ def test_persisted_resolution_reasons_validate_currency_and_civil_dates():
         )
 
 
+def test_identity_restoration_marker_rejects_unstructured_or_partial_facts():
+    facts = (
+        ("baseline_generation", 1),
+        ("baseline_algorithm_version", "2"),
+        ("baseline_config_version", "1"),
+    )
+    assert _reason_json((Reason("identity_conflict", facts),)) == [
+        {
+            "code": "identity_conflict",
+            "facts": {
+                "baseline_generation": 1,
+                "baseline_algorithm_version": "2",
+                "baseline_config_version": "1",
+            },
+        }
+    ]
+    with pytest.raises(ValueError, match="unexpected"):
+        _reason_json((Reason("identity_conflict", (("baseline_generation", 1),)),))
+    with pytest.raises(ValueError, match="identity baseline"):
+        _reason_json(
+            (
+                Reason(
+                    "identity_conflict",
+                    facts[:-1] + (("baseline_config_version", "bank secret"),),
+                ),
+            )
+        )
+    with pytest.raises(ValueError, match="identity baseline"):
+        _reason_json(
+            (Reason("identity_conflict", (("baseline_generation", True),) + facts[1:]),)
+        )
+
+
 async def test_reconcile_uses_supplied_session_and_leaves_sentinel_untouched(
     sample, tmp_path, monkeypatch
 ):
@@ -1931,6 +1964,175 @@ async def test_prior_generation_merchant_identity_survives_current_correction(
     assert "identity_conflict" in {item["code"] for item in stream.reasons}
     assert stream.next_date is None and stream.expected_cents is None
     assert await reconcile(sample, "a", 2, DAY, (corrected,)) == (after,)
+
+
+async def _replace_track_versions(
+    sample,
+    generation: int,
+    merchant: str,
+    *,
+    currency: str = "USD",
+    descriptor: str | None = None,
+    amount: int = 1200,
+) -> None:
+    previous = (
+        await sample.scalars(
+            select(EvidenceVersion)
+            .where(EvidenceVersion.owner_id == "a", EvidenceVersion.valid_to.is_(None))
+            .order_by(EvidenceVersion.source_id)
+        )
+    ).all()
+    for row in previous:
+        row.valid_to = generation
+        cache = await sample.get(Transaction, f"tx-{row.source_id}")
+        cache.amount_cents = amount
+        cache.currency_code = currency
+    await sample.flush()
+    for row in previous:
+        sample.add(
+            EvidenceVersion(
+                owner_id="a",
+                id=f"version-{generation}-{row.source_id}",
+                source_id=row.source_id,
+                connection_id=row.connection_id,
+                card_id=row.card_id,
+                institution_id=row.institution_id,
+                posted_date=row.posted_date,
+                amount_cents=amount,
+                currency=currency,
+                currency_source="explicit",
+                merchant_id=f"entity-{merchant.lower()}",
+                merchant=merchant,
+                descriptor=descriptor or merchant,
+                category=row.category,
+                predecessor_id=row.predecessor_id,
+                observed_at=OBSERVED,
+                valid_from=generation,
+            )
+        )
+    state = await sample.scalar(select(State).where(State.owner_id == "a"))
+    state.generation = generation
+    await sample.flush()
+
+
+async def test_exact_restoration_recovers_conflicted_stream_once(sample):
+    await seed_track(sample)
+    (original,) = await detected(sample, 1)
+    (first,) = await reconcile(sample, "a", 1, DAY, (original,))
+    stream = await sample.get(Stream, ("a", first.id))
+    assert stream.next_date == date(2026, 4, 5)
+
+    await _replace_track_versions(sample, 2, "Other")
+    (contradictory,) = await detected(sample, 2)
+    (withheld,) = await reconcile(sample, "a", 2, DAY, (contradictory,))
+    assert withheld.id == first.id
+    assert stream.next_date is None and stream.expected_cents is None
+    assert "identity_conflict" in {reason["code"] for reason in stream.reasons}
+    marker = next(
+        reason["facts"]
+        for reason in stream.reasons
+        if reason["code"] == "identity_conflict"
+    )
+    assert marker == {
+        "baseline_generation": 1,
+        "baseline_algorithm_version": original.algorithm_version,
+        "baseline_config_version": original.config_version,
+    }
+    assert await reconcile(sample, "a", 2, DAY, (contradictory,)) == (withheld,)
+
+    await _replace_track_versions(sample, 3, "Studio")
+    (restored_prediction,) = await detected(sample, 3)
+    assert restored_prediction.expected == Money("USD", 1200)
+    (restored,) = await reconcile(sample, "a", 3, DAY, (restored_prediction,))
+    assert restored.id == first.id and restored.status == "active"
+    assert stream.next_date == date(2026, 4, 5)
+    assert stream.expected_cents == 1200 and stream.expected_currency == "USD"
+    assert "identity_conflict" not in {reason["code"] for reason in stream.reasons}
+    assert await reconcile(sample, "a", 3, DAY, (restored_prediction,)) == (restored,)
+    assert await sample.scalar(select(func.count()).select_from(Decision)) == 0
+
+
+@pytest.mark.parametrize(
+    ("currency", "descriptor", "amount"),
+    (
+        ("CAD", "Studio", 1200),
+        ("USD", "Studio Premium", 1200),
+        ("USD", "Studio", 1300),
+    ),
+)
+async def test_restoration_requires_every_original_versioned_fact(
+    sample, currency, descriptor, amount
+):
+    await seed_track(sample)
+    (original,) = await detected(sample, 1)
+    (first,) = await reconcile(sample, "a", 1, DAY, (original,))
+    stream = await sample.get(Stream, ("a", first.id))
+
+    await _replace_track_versions(sample, 2, "Other")
+    (contradictory,) = await detected(sample, 2)
+    await reconcile(sample, "a", 2, DAY, (contradictory,))
+    assert stream.next_date is None
+
+    await _replace_track_versions(
+        sample, 3, "Studio", currency=currency, descriptor=descriptor, amount=amount
+    )
+    (not_exact,) = await detected(sample, 3)
+    (withheld,) = await reconcile(sample, "a", 3, DAY, (not_exact,))
+    assert withheld.id == first.id
+    assert stream.next_date is None and stream.expected_cents is None
+    assert "identity_conflict" in {reason["code"] for reason in stream.reasons}
+    assert await reconcile(sample, "a", 3, DAY, (not_exact,)) == (withheld,)
+
+    await _replace_track_versions(sample, 4, "Studio")
+    (exact,) = await detected(sample, 4)
+    (restored,) = await reconcile(sample, "a", 4, DAY, (exact,))
+    assert restored.id == first.id
+    assert stream.next_date == date(2026, 4, 5)
+    assert stream.expected_cents == 1200 and stream.expected_currency == "USD"
+    assert await reconcile(sample, "a", 4, DAY, (exact,)) == (restored,)
+
+
+async def test_restoration_does_not_follow_changed_detector_config_on_rerun(sample):
+    await seed_track(sample)
+    (original,) = await detected(sample, 1)
+    (first,) = await reconcile(sample, "a", 1, DAY, (original,))
+    stream = await sample.get(Stream, ("a", first.id))
+
+    await _replace_track_versions(sample, 2, "Other")
+    (contradictory,) = await detected(sample, 2)
+    await reconcile(sample, "a", 2, DAY, (contradictory,))
+    assert stream.next_date is None
+
+    await _replace_track_versions(sample, 3, "Studio")
+    (restored_prediction,) = await detected(sample, 3)
+    changed_config = replace(restored_prediction, config_version="next-rules")
+    (withheld,) = await reconcile(sample, "a", 3, DAY, (changed_config,))
+    assert withheld.id == first.id
+    assert stream.next_date is None and stream.expected_cents is None
+    assert await reconcile(sample, "a", 3, DAY, (changed_config,)) == (withheld,)
+    assert stream.next_date is None and stream.expected_cents is None
+
+
+async def test_unmarked_legacy_identity_conflict_has_no_rollback_proof(sample):
+    await seed_track(sample)
+    (candidate,) = await detected(sample, 1)
+    (first,) = await reconcile(sample, "a", 1, DAY, (candidate,))
+    stream = await sample.get(Stream, ("a", first.id))
+    stream.reasons = [{"code": "identity_conflict", "facts": {}}]
+    await sample.flush()
+
+    (withheld,) = await reconcile(sample, "a", 1, DAY, (candidate,))
+    assert withheld.id == first.id
+    assert stream.next_date is None and stream.expected_cents is None
+    assert (
+        next(
+            reason["facts"]
+            for reason in stream.reasons
+            if reason["code"] == "identity_conflict"
+        )
+        == {}
+    )
+    assert await reconcile(sample, "a", 1, DAY, (candidate,)) == (withheld,)
 
 
 async def test_disconnected_bank_evidence_cannot_keep_a_forecast(sample):

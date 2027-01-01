@@ -51,6 +51,11 @@ _REASON_FACTS = {
     },
     "currency_unverified": set(),
     "anchor_conflict": {"confirmed_anchor", "detected_anchor"},
+    "identity_conflict": {
+        "baseline_generation",
+        "baseline_algorithm_version",
+        "baseline_config_version",
+    },
 }
 _REASON_CODES = frozenset(_REASON_FACTS) | frozenset(
     {
@@ -115,6 +120,21 @@ _EXCLUSION_REASONS = frozenset(
         "manual_exclusion",
         "uncertain_currency",
     }
+)
+_RESTORED_FACTS = (
+    "source_id",
+    "connection_id",
+    "card_id",
+    "institution_id",
+    "posted_date",
+    "amount_cents",
+    "currency",
+    "currency_source",
+    "merchant_id",
+    "merchant",
+    "descriptor",
+    "category",
+    "predecessor_id",
 )
 
 
@@ -565,6 +585,63 @@ def _mixed_merchants(rows: Sequence[EvidenceRow]) -> bool:
     )
 
 
+def _prior_identity_conflict(
+    reasons: list[dict] | None,
+) -> tuple[bool, tuple[int, str, str] | None]:
+    """Keep an unproven legacy conflict sticky; only our bounded marker can clear."""
+    conflicts = [
+        reason
+        for reason in reasons or ()
+        if isinstance(reason, dict) and reason.get("code") == "identity_conflict"
+    ]
+    if not conflicts:
+        return False, None
+    if len(conflicts) != 1:
+        return True, None
+    facts = conflicts[0].get("facts")
+    if not isinstance(facts, dict) or set(facts) != _REASON_FACTS["identity_conflict"]:
+        return True, None
+    generation = facts["baseline_generation"]
+    algorithm = facts["baseline_algorithm_version"]
+    config = facts["baseline_config_version"]
+    if (
+        type(generation) is not int
+        or generation < 0
+        or not _safe_version(algorithm)
+        or not _safe_version(config)
+    ):
+        return True, None
+    return True, (generation, algorithm, config)
+
+
+def _safe_version(value: object) -> bool:
+    return (
+        type(value) is str
+        and 0 < len(value) <= 32
+        and value.isascii()
+        and all(char.isalnum() or char in ".-_" for char in value)
+    )
+
+
+def _same_versioned_facts(current: EvidenceRow, baseline: EvidenceRow) -> bool:
+    """Ignore only version times and IDs; every bank and detector fact must match."""
+    return all(
+        getattr(current, field) == getattr(baseline, field) for field in _RESTORED_FACTS
+    )
+
+
+def _members_at(
+    memberships: Sequence[Membership], stream_id: str, generation: int
+) -> set[str]:
+    return {
+        row.source_id
+        for row in memberships
+        if row.stream_id == stream_id
+        and row.valid_from <= generation
+        and (row.valid_to is None or generation < row.valid_to)
+    }
+
+
 def _settings(row: Decision | None, stream_id: str) -> DecisionSettings:
     if row is None:
         return DecisionSettings(stream_id)
@@ -603,6 +680,8 @@ def _reason_json(reasons: Sequence[Reason]) -> list[dict]:
         actual = set(facts)
         if reason.code == "currency_conflict":
             valid = "detected_currency" in actual and actual <= expected
+        elif reason.code == "identity_conflict":
+            valid = not actual or actual == expected
         else:
             valid = actual == expected
         if not valid or len(facts) != len(reason.facts):
@@ -639,6 +718,14 @@ def _reason_json(reasons: Sequence[Reason]) -> list[dict]:
                 for value in facts.values()
             ):
                 raise ValueError("invalid anchor facts")
+        elif reason.code == "identity_conflict":
+            if facts and (
+                type(facts["baseline_generation"]) is not int
+                or facts["baseline_generation"] < 0
+                or not _safe_version(facts["baseline_algorithm_version"])
+                or not _safe_version(facts["baseline_config_version"])
+            ):
+                raise ValueError("invalid identity baseline")
         elif any(type(value) is not int for value in facts.values()):
             raise ValueError("invalid numeric reason fact")
         result.append(
@@ -993,36 +1080,107 @@ async def reconcile(
     decisions = await _latest_decisions(session, owner_id, as_of)
     desired: dict[str, str] = {}
     affected: set[str] = set()
+    baseline_cache: dict[int, dict[str, EvidenceRow]] = {}
     for match in matches:
         prediction = effective_by_key[match.prediction_key]
         stream = stream_by_id.get(match.stream_id) if match.stream_id else None
-        retained_conflict = bool(
-            stream
-            and any(
-                reason.get("code") == "identity_conflict"
-                for reason in stream.reasons or ()
-            )
-            and not all(source_id in pins for source_id in prediction.evidence_ids)
+        had_conflict, baseline_marker = _prior_identity_conflict(
+            stream.reasons if stream else None
         )
+        baseline_generation = baseline_marker[0] if baseline_marker else None
+        sources = set(prediction.evidence_ids)
+        restored = False
         if (
-            match.conflicts
-            or match.prediction_key in mixed_merchants
-            or retained_conflict
-            or excluded.intersection(prediction.evidence_ids)
+            stream is not None
+            and had_conflict
+            and baseline_generation is not None
+            and baseline_generation < generation
+            and baseline_marker[1] == prediction.algorithm_version == ALGORITHM_VERSION
+            and baseline_marker[2] == prediction.config_version
+            and match.prediction_key not in mixed_merchants
+            and not excluded.intersection(sources)
+            and _members_at(all_memberships, stream.id, baseline_generation) == sources
         ):
-            code = (
-                "identity_conflict"
-                if match.conflicts
-                or match.prediction_key in mixed_merchants
-                or retained_conflict
-                else "manual_exclusion"
+            if baseline_generation not in baseline_cache:
+                baseline_cache[baseline_generation] = {
+                    row.source_id: row
+                    for row in await load_evidence(
+                        session,
+                        owner_id,
+                        baseline_generation,
+                        decision_version=state.decision_version,
+                    )
+                }
+            baseline_rows = baseline_cache[baseline_generation]
+            restored = all(
+                source_id in baseline_rows
+                and _same_versioned_facts(
+                    by_source[source_id], baseline_rows[source_id]
+                )
+                for source_id in sources
+            )
+            if restored:
+                # The caller's prediction must still be reproducible from the
+                # exact clean bank facts. A model/config change or a forged
+                # candidate cannot inherit an older stream's eligibility.
+                prior_rows = tuple(
+                    _evidence(baseline_rows[source_id]) for source_id in sorted(sources)
+                )
+                restored = prediction in detect(
+                    group(prior_rows, as_of),
+                    as_of,
+                    DetectionConfig(version=prediction.config_version),
+                )
+        identity_conflict = (
+            bool(
+                (match.conflicts or match.prediction_key in mixed_merchants)
+                or (
+                    had_conflict and not all(source_id in pins for source_id in sources)
+                )
+            )
+            and not restored
+        )
+        if identity_conflict or excluded.intersection(prediction.evidence_ids):
+            code = "identity_conflict" if identity_conflict else "manual_exclusion"
+            marker = baseline_marker if had_conflict else None
+            if (
+                marker is None
+                and stream is not None
+                and not had_conflict
+                and identity_conflict
+                and state.algorithm_version
+                == prediction.algorithm_version
+                == ALGORITHM_VERSION
+                and state.config_version == prediction.config_version
+                and _members_at(all_memberships, stream.id, prior_generation) == sources
+                and sources <= history_by_source.keys()
+            ):
+                # The stream was clean at this committed generation. Preserve
+                # only its generation, never source text, for a strict rollback
+                # proof if the bank later restores every original fact.
+                marker = (
+                    prior_generation,
+                    state.algorithm_version,
+                    state.config_version,
+                )
+            reason = (
+                Reason(
+                    code,
+                    (
+                        ("baseline_generation", marker[0]),
+                        ("baseline_algorithm_version", marker[1]),
+                        ("baseline_config_version", marker[2]),
+                    ),
+                )
+                if code == "identity_conflict" and marker is not None
+                else Reason(code)
             )
             prediction = replace(
                 prediction,
                 confidence=Confidence.POSSIBLE,
                 expected=None,
                 next_date=None,
-                reasons=prediction.reasons + (Reason(code),),
+                reasons=prediction.reasons + (reason,),
             )
         if stream is None:
             stream = Stream(owner_id=owner_id, id=new_id())
