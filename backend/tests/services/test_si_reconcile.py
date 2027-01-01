@@ -180,6 +180,117 @@ def test_corrected_currency_needs_new_confirmation_even_without_override():
     assert restored.next_date == date(2026, 4, 5)
 
 
+@pytest.mark.parametrize("override_currency", ("USD", "EUR"))
+def test_missing_detected_currency_cannot_borrow_manual_amount_for_forecast(
+    override_currency,
+):
+    as_of = date(2026, 3, 10)
+    rows = (
+        posting("jan", date(2026, 1, 5), category="Utilities"),
+        posting("feb", date(2026, 2, 5), category="Utilities"),
+        posting("mar", date(2026, 3, 5), category="Utilities"),
+        posting("extra", date(2026, 3, 6), category="Utilities"),
+    )
+    (detected,) = detect(group(rows, as_of), as_of, DetectionConfig())
+    assert detected.kind is StreamKind.BILL
+    assert detected.confidence is Confidence.POSSIBLE
+    assert detected.frequency is Frequency.MONTHLY
+    assert detected.expected is None and detected.next_date is None
+    assert any(reason.code == "unmatched_purchase" for reason in detected.reasons)
+    assert not any(reason.code == "uncertain_currency" for reason in detected.reasons)
+    stream = Link(
+        "stable", detected.key, detected.evidence_ids, date(2026, 3, 6), as_of
+    )
+    edited = next_settings(
+        DecisionSettings("stable"),
+        DecisionCommand(
+            "stable",
+            0,
+            0,
+            1,
+            "edit",
+            date(2026, 3, 7),
+            expected=Money(override_currency, 1800),
+        ),
+        None,
+    )
+    with pytest.raises(ValueError, match="currency"):
+        next_settings(
+            edited,
+            DecisionCommand("stable", 0, edited.version, 1, "confirm", as_of),
+            detected,
+        )
+    hydrated = DecisionSettings(
+        "stable",
+        version=edited.version,
+        effective_date=edited.effective_date,
+        expected=edited.expected,
+        confirmed=True,
+        confirmed_frequency=Frequency.MONTHLY,
+        confirmed_currency=override_currency,
+    )
+    (result,) = resolve((detected,), (hydrated,), (stream,), as_of)
+    assert result.lifecycle is Lifecycle.ACTIVE
+    assert result.historically_recognized
+    assert not result.included and result.next_date is None
+    assert result.expected is None
+    assert result.decision is hydrated
+    assert Reason("currency_unverified") in result.reasons
+
+
+def test_missing_detected_currency_blocks_old_confirmation_without_override():
+    as_of = date(2026, 3, 10)
+    uncertain = replace(prediction(kind=StreamKind.BILL), expected=None, next_date=None)
+    old_confirmation = DecisionSettings(
+        "stable",
+        1,
+        as_of,
+        confirmed=True,
+        confirmed_frequency=Frequency.MONTHLY,
+        confirmed_currency="USD",
+    )
+    (resolved,) = resolve((uncertain,), (old_confirmation,), (link(),), as_of)
+    assert resolved.historically_recognized
+    assert not resolved.included and resolved.next_date is None
+    assert resolved.expected is None
+    assert Reason("currency_unverified") in resolved.reasons
+
+
+@pytest.mark.parametrize(
+    ("detected_amount", "override_amount", "confirmed", "should_include"),
+    (
+        (Money("USD", 1200), None, False, True),
+        (Money("USD", 1200), Money("USD", 1800), False, True),
+        (Money("USD", 1200), Money("EUR", 1800), False, False),
+        (Money("USD", 1200), Money("USD", 1800), True, True),
+        (None, None, False, False),
+        (None, Money("USD", 1800), False, False),
+        (None, Money("USD", 1800), True, False),
+    ),
+)
+def test_forward_money_needs_detected_currency_and_future_date(
+    detected_amount, override_amount, confirmed, should_include
+):
+    as_of = date(2026, 3, 10)
+    detected = replace(prediction(), expected=detected_amount)
+    choice = DecisionSettings(
+        "stable",
+        1,
+        as_of,
+        expected=override_amount,
+        confirmed=confirmed,
+        confirmed_frequency=Frequency.MONTHLY if confirmed else None,
+        confirmed_currency="USD" if confirmed else None,
+    )
+    (result,) = resolve((detected,), (choice,), (link(),), as_of)
+    assert result.included is should_include
+    assert (result.next_date is not None) is should_include
+    if not should_include and (
+        detected_amount is None or override_amount == Money("EUR", 1800)
+    ):
+        assert result.expected is None
+
+
 @pytest.mark.parametrize(
     ("as_of", "status"),
     (
@@ -244,8 +355,38 @@ def test_past_due_slot_is_never_rolled_forward_while_inside_jitter():
         date(2026, 4, 6),
     )
     assert resolved.lifecycle is Lifecycle.ACTIVE
-    assert resolved.included
+    assert resolved.historically_recognized
+    assert not resolved.included
     assert resolved.next_date is None
+
+
+@pytest.mark.parametrize("missing_date", (None, date(2026, 3, 5)))
+def test_known_currency_without_future_detected_date_cannot_be_included(missing_date):
+    as_of = date(2026, 3, 10)
+    stale = replace(prediction(), next_date=missing_date)
+    (resolved,) = resolve((stale,), (), (link(),), as_of)
+    assert resolved.lifecycle is Lifecycle.ACTIVE
+    assert resolved.historically_recognized
+    assert not resolved.included and resolved.next_date is None
+
+
+def test_confirmed_alternate_cadence_can_compute_verified_future_date():
+    as_of = date(2026, 3, 10)
+    detected = replace(prediction(), next_date=None)
+    confirmed = DecisionSettings(
+        "stable",
+        1,
+        as_of,
+        frequency=Frequency.SEMIANNUAL,
+        expected=Money("USD", 1800),
+        confirmed=True,
+        confirmed_frequency=Frequency.SEMIANNUAL,
+        confirmed_currency="USD",
+    )
+    (resolved,) = resolve((detected,), (confirmed,), (link(),), as_of)
+    assert resolved.lifecycle is Lifecycle.ACTIVE
+    assert resolved.historically_recognized and resolved.included
+    assert resolved.next_date == date(2026, 7, 5)
 
 
 def test_confirmed_probable_bill_is_projectable_but_card_payment_is_not():

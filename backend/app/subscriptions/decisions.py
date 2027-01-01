@@ -119,6 +119,9 @@ def next_settings(
         anchor = prediction.anchor if prediction else None
         if frequency is None or expected is None or anchor is None:
             raise ValueError("confirmation needs usable cadence, anchor and amount")
+        if prediction is not None and prediction.expected is None:
+            # A manual amount cannot prove the currency of posted evidence.
+            raise ValueError("confirmation needs verified evidence currency")
         if (
             prediction is not None
             and prediction.expected is not None

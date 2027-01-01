@@ -94,6 +94,21 @@ def test_confirmation_rejects_override_saved_without_evidence_in_other_currency(
     assert accepted.confirmed_currency == "USD"
 
 
+def test_confirmation_cannot_borrow_manual_amount_without_detected_currency():
+    unknown_amount = prediction(StreamKind.BILL, expected=None)
+    edited = next_settings(
+        DecisionSettings("stream"),
+        command("edit", expected=Money("USD", 1800)),
+        None,
+    )
+    with pytest.raises(ValueError, match="currency"):
+        next_settings(
+            edited,
+            command("confirm", decision_version=edited.version),
+            unknown_amount,
+        )
+
+
 def test_cadence_edit_requires_fresh_confirmation_without_losing_classification():
     p = prediction(StreamKind.BILL)
     confirmed = next_settings(DecisionSettings("stream"), command("confirm"), p)

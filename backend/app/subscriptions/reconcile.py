@@ -247,10 +247,15 @@ def resolve(
             and confirmed_currency != detected_currency
         )
         currency_conflict = override_conflict or confirmation_conflict
-        expected = None if currency_conflict else chosen_expected
+        # Prediction.expected is the pure contract's only validated evidence
+        # currency. An owner's amount alone cannot fill that missing proof.
+        currency_unverified = bool(prediction and prediction.expected is None)
+        expected = None if currency_conflict or currency_unverified else chosen_expected
         historical_expected = (
             prediction.expected if currency_conflict and prediction else expected
         )
+        if currency_unverified:
+            historical_expected = chosen_expected
         reasons = prediction.reasons if prediction else ()
         if currency_conflict:
             currency_facts = [("detected_currency", detected_currency)]
@@ -259,6 +264,8 @@ def resolve(
             if confirmation_conflict:
                 currency_facts.append(("confirmed_currency", confirmed_currency))
             reasons += (Reason("currency_conflict", tuple(currency_facts)),)
+        if currency_unverified:
+            reasons += (Reason("currency_unverified"),)
         eligible_kind = bool(
             prediction
             and (
@@ -282,8 +289,10 @@ def resolve(
             eligible_kind
             and high_or_confirmed
             and frequency is not None
-            and historical_expected is not None
-            and historical_expected.cents > 0
+            and (
+                (historical_expected is not None and historical_expected.cents > 0)
+                or (choice and choice.confirmed and currency_unverified)
+            )
             and prediction.anchor is not None
             and not prediction.duplicate_keys
             and not any(
@@ -298,20 +307,24 @@ def resolve(
             and link.last_posted is not None
             and status not in (Lifecycle.DISMISSED, Lifecycle.MERGED)
         )
+        future_date = None
+        if prediction and frequency:
+            if frequency == prediction.frequency:
+                if prediction.next_date is not None and prediction.next_date > as_of:
+                    future_date = prediction.next_date
+            elif prediction.anchor is not None:
+                future_date = _next_future_slot(prediction.anchor, frequency, as_of)
         included = bool(
             historical
             and status is Lifecycle.ACTIVE
             and aligned
+            and future_date is not None
+            and expected is not None
             and not currency_conflict
+            and not currency_unverified
             and not _needs_cadence_confirmation(choice, prediction, frequency)
         )
-        next_date = None
-        if included and prediction and frequency:
-            if frequency == prediction.frequency:
-                if prediction.next_date is not None and prediction.next_date > as_of:
-                    next_date = prediction.next_date
-            else:
-                next_date = _next_future_slot(prediction.anchor, frequency, as_of)
+        next_date = future_date if included else None
         results.append(
             Resolved(
                 link.stream_id,
