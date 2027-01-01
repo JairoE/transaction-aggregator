@@ -1,6 +1,6 @@
 """Guarded owner merge over current migrated subscription evidence."""
 
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 
 import pytest
 from sqlalchemy import func, select
@@ -227,6 +227,7 @@ async def test_merge_requires_canonical_charges_and_rerun_counts_once(database) 
         await session.commit()
     async with database.session() as session:
         assert await _counts(session) == (1, 1, 6, 9)
+
         assert (await session.get(Stream, ("owner", "right"))).survivor_id == "left"
         assert (await session.get(Stream, ("owner", "left"))).expected_cents is None
         assert (await session.get(State, ("other", "state"))).decision_version == 0
@@ -261,6 +262,273 @@ async def test_merge_requires_canonical_charges_and_rerun_counts_once(database) 
             "USD",
         )
         assert right.status == "merged" and right.expected_cents is None
+        assert await _counts(session) == (1, 1, 6, 9)
+
+
+@pytest.mark.parametrize(
+    ("corrected_sources", "merchant", "amount", "prior_rerun"),
+    [
+        (("b-1", "b-2", "b-3"), "Different Vendor", 1200, False),
+        (("b-2",), "Different Vendor", 1200, False),
+        (("b-2",), "Streamly", 5000, False),
+        (("b-1", "b-2", "b-3"), "Different Vendor", 1200, True),
+    ],
+)
+async def test_corrected_excluded_merge_source_stays_pending_review(
+    database, corrected_sources, merchant, amount, prior_rerun
+) -> None:
+    await _seed(database)
+    async with database.session() as session:
+        await apply_decision(session, "owner", _command())
+        await session.commit()
+    async with database.session() as session:
+        rows = await load_evidence(session, "owner", 2, decision_version=1)
+        await reconcile(
+            session,
+            "owner",
+            2,
+            DAY,
+            detect(
+                group(tuple(to_evidence(row) for row in rows), DAY),
+                DAY,
+                DetectionConfig(),
+            ),
+        )
+        await session.commit()
+    if prior_rerun:
+        async with database.session() as session:
+            state = await session.get(State, ("owner", "state"))
+            assert state is not None
+            state.generation = 3
+            await session.commit()
+        async with database.session() as session:
+            rows = await load_evidence(session, "owner", 3, decision_version=1)
+            await reconcile(
+                session,
+                "owner",
+                3,
+                DAY,
+                detect(
+                    group(tuple(to_evidence(row) for row in rows), DAY),
+                    DAY,
+                    DetectionConfig(),
+                ),
+            )
+            await session.commit()
+    generation = 4 if prior_rerun else 3
+    async with database.session() as session:
+        for source_id in corrected_sources:
+            old = await session.get(EvidenceVersion, ("owner", f"version-{source_id}"))
+            assert old is not None
+            old.valid_to = generation
+            cached = await session.get(Transaction, f"tx-{source_id}")
+            assert cached is not None
+            cached.amount_cents = amount
+            cached.name = merchant
+            await session.flush()
+            session.add(
+                EvidenceVersion(
+                    id=f"corrected-{source_id}",
+                    owner_id="owner",
+                    source_id=source_id,
+                    valid_from=generation,
+                    connection_id=old.connection_id,
+                    card_id=old.card_id,
+                    institution_id=old.institution_id,
+                    posted_date=old.posted_date,
+                    amount_cents=amount,
+                    currency="USD",
+                    currency_source="explicit",
+                    merchant=merchant,
+                    descriptor=merchant.upper(),
+                    category="subscription",
+                    observed_at=OBSERVED + timedelta(hours=1),
+                )
+            )
+        state = await session.get(State, ("owner", "state"))
+        assert state is not None
+        state.generation = generation
+        await session.commit()
+    async with database.session() as session:
+        rows = await load_evidence(session, "owner", generation, decision_version=1)
+        predictions = detect(
+            group(tuple(to_evidence(row) for row in rows), DAY), DAY, DetectionConfig()
+        )
+        assert set(corrected_sources) <= {
+            source for prediction in predictions for source in prediction.evidence_ids
+        }
+        with pytest.raises(Conflict, match="excluded source.*changed"):
+            await reconcile(session, "owner", generation, DAY, predictions)
+        # A caught conflict must not commit a partial projection.
+        await session.commit()
+    async with database.session() as session:
+        state = await session.get(State, ("owner", "state"))
+        survivor = await session.get(Stream, ("owner", "left"))
+        assert state is not None and survivor is not None
+        assert (state.generation, state.processed_generation) == (
+            generation,
+            generation - 1,
+        )
+        assert (survivor.status, survivor.expected_cents) == ("active", 1200)
+        assert await _counts(session) == (1, 1, 6, 9)
+
+
+async def test_same_facts_excluded_version_remains_one_canonical_charge(
+    database,
+) -> None:
+    await _seed(database)
+    async with database.session() as session:
+        await apply_decision(session, "owner", _command())
+        await session.commit()
+    async with database.session() as session:
+        rows = await load_evidence(session, "owner", 2, decision_version=1)
+        predictions = detect(
+            group(tuple(to_evidence(row) for row in rows), DAY), DAY, DetectionConfig()
+        )
+        await reconcile(session, "owner", 2, DAY, predictions)
+        await session.commit()
+    async with database.session() as session:
+        old = await session.get(EvidenceVersion, ("owner", "version-b-2"))
+        assert old is not None
+        old.valid_to = 3
+        await session.flush()
+        session.add(
+            EvidenceVersion(
+                id="same-facts-b-2",
+                owner_id="owner",
+                source_id="b-2",
+                valid_from=3,
+                connection_id=old.connection_id,
+                card_id=old.card_id,
+                institution_id=old.institution_id,
+                posted_date=old.posted_date,
+                amount_cents=old.amount_cents,
+                currency=old.currency,
+                currency_source=old.currency_source,
+                merchant_id=old.merchant_id,
+                merchant=old.merchant,
+                descriptor=old.descriptor,
+                category=old.category,
+                predecessor_id=old.predecessor_id,
+                observed_at=OBSERVED + timedelta(hours=1),
+            )
+        )
+        state = await session.get(State, ("owner", "state"))
+        assert state is not None
+        state.generation = 3
+        await session.commit()
+    async with database.session() as session:
+        rows = await load_evidence(session, "owner", 3, decision_version=1)
+        predictions = detect(
+            group(tuple(to_evidence(row) for row in rows), DAY), DAY, DetectionConfig()
+        )
+        await reconcile(session, "owner", 3, DAY, predictions)
+        await session.commit()
+    async with database.session() as session:
+        state = await session.get(State, ("owner", "state"))
+        survivor = await session.get(Stream, ("owner", "left"))
+        assert state is not None and survivor is not None
+        assert (state.generation, state.processed_generation) == (3, 3)
+        assert (survivor.status, survivor.expected_cents) == ("active", 1200)
+        assert await _counts(session) == (1, 1, 6, 9)
+
+
+@pytest.mark.parametrize(
+    ("merchant", "needs_review"),
+    [("Different Vendor", True), ("Streamly", False)],
+)
+async def test_removed_excluded_sources_reappearance_respects_original_facts(
+    database, merchant, needs_review
+) -> None:
+    await _seed(database)
+    async with database.session() as session:
+        await apply_decision(session, "owner", _command())
+        await session.commit()
+    async with database.session() as session:
+        rows = await load_evidence(session, "owner", 2, decision_version=1)
+        await reconcile(
+            session,
+            "owner",
+            2,
+            DAY,
+            detect(
+                group(tuple(to_evidence(row) for row in rows), DAY),
+                DAY,
+                DetectionConfig(),
+            ),
+        )
+        await session.commit()
+    async with database.session() as session:
+        for source_id in ("b-1", "b-2", "b-3"):
+            old = await session.get(EvidenceVersion, ("owner", f"version-{source_id}"))
+            assert old is not None
+            old.valid_to = 3
+        state = await session.get(State, ("owner", "state"))
+        assert state is not None
+        state.generation = 3
+        await session.commit()
+    async with database.session() as session:
+        rows = await load_evidence(session, "owner", 3, decision_version=1)
+        await reconcile(
+            session,
+            "owner",
+            3,
+            DAY,
+            detect(
+                group(tuple(to_evidence(row) for row in rows), DAY),
+                DAY,
+                DetectionConfig(),
+            ),
+        )
+        await session.commit()
+    async with database.session() as session:
+        for source_id in ("b-1", "b-2", "b-3"):
+            old = await session.get(EvidenceVersion, ("owner", f"version-{source_id}"))
+            assert old is not None
+            session.add(
+                EvidenceVersion(
+                    id=f"returned-{source_id}",
+                    owner_id="owner",
+                    source_id=source_id,
+                    valid_from=4,
+                    connection_id=old.connection_id,
+                    card_id=old.card_id,
+                    institution_id=old.institution_id,
+                    posted_date=old.posted_date,
+                    amount_cents=old.amount_cents,
+                    currency=old.currency,
+                    currency_source=old.currency_source,
+                    merchant=merchant,
+                    descriptor=merchant.upper(),
+                    category=old.category,
+                    observed_at=OBSERVED + timedelta(hours=1),
+                )
+            )
+        state = await session.get(State, ("owner", "state"))
+        assert state is not None
+        state.generation = 4
+        await session.commit()
+    async with database.session() as session:
+        rows = await load_evidence(session, "owner", 4, decision_version=1)
+        predictions = detect(
+            group(tuple(to_evidence(row) for row in rows), DAY), DAY, DetectionConfig()
+        )
+        assert len(predictions) == 2
+        if needs_review:
+            with pytest.raises(Conflict, match="excluded source.*changed"):
+                await reconcile(session, "owner", 4, DAY, predictions)
+        else:
+            await reconcile(session, "owner", 4, DAY, predictions)
+        await session.commit()
+    async with database.session() as session:
+        state = await session.get(State, ("owner", "state"))
+        survivor = await session.get(Stream, ("owner", "left"))
+        assert state is not None and survivor is not None
+        assert (state.generation, state.processed_generation) == (
+            4,
+            3 if needs_review else 4,
+        )
+        assert (survivor.status, survivor.expected_cents) == ("active", 1200)
         assert await _counts(session) == (1, 1, 6, 9)
 
 

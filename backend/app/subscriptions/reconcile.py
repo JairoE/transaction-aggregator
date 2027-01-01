@@ -42,6 +42,7 @@ from .models import (
     CurrencyApproval,
     Decision,
     EvidenceVersion,
+    Lineage,
     Membership,
     State,
     Stream,
@@ -788,7 +789,7 @@ async def _latest_decisions(
 
 async def _pins(
     session: AsyncSession, owner_id: str
-) -> tuple[dict[str, str], set[str]]:
+) -> tuple[dict[str, str], set[str], dict[str, int]]:
     rows = (
         await session.scalars(
             select(Assignment)
@@ -798,6 +799,24 @@ async def _pins(
         )
     ).all()
     latest = {row.source_id: row for row in rows}
+    excluded_versions = {
+        row.decision_version for row in latest.values() if row.action == "exclude"
+    }
+    merge_versions = (
+        set(
+            (
+                await session.scalars(
+                    select(Decision.version).where(
+                        Decision.owner_id == owner_id,
+                        Decision.action == "merge",
+                        Decision.version.in_(excluded_versions),
+                    )
+                )
+            ).all()
+        )
+        if excluded_versions
+        else set()
+    )
     return (
         {
             source_id: row.stream_id
@@ -805,6 +824,11 @@ async def _pins(
             if row.action == "pin"
         },
         {source_id for source_id, row in latest.items() if row.action == "exclude"},
+        {
+            source_id: row.decision_version
+            for source_id, row in latest.items()
+            if row.action == "exclude" and row.decision_version in merge_versions
+        },
     )
 
 
@@ -1138,6 +1162,84 @@ def _combine_owner_merges(
     return tuple(sorted(standalone, key=lambda item: item.key))
 
 
+async def _guard_corrected_merge_exclusions(
+    session: AsyncSession,
+    owner_id: str,
+    merge_excluded: dict[str, int],
+    raw_sources: set[str],
+    current: dict[str, EvidenceRow],
+) -> None:
+    """A duplicate choice applies only while its original bank facts still hold."""
+    sources = raw_sources.intersection(merge_excluded)
+    if not sources:
+        return
+    decision_versions = {merge_excluded[source] for source in sources}
+    edges = (
+        await session.scalars(
+            select(Lineage)
+            .where(
+                Lineage.owner_id == owner_id,
+                Lineage.decision_version.in_(decision_versions),
+            )
+            .execution_options(populate_existing=True)
+        )
+    ).all()
+    by_decision = {edge.decision_version: edge for edge in edges}
+    if len(edges) != len(decision_versions) or len(by_decision) != len(edges):
+        raise Conflict("excluded source merge proof unavailable")
+    retired_ids = {edge.parent_id for edge in edges}
+    closed = (
+        await session.execute(
+            select(Membership.stream_id, Membership.valid_to).where(
+                Membership.owner_id == owner_id,
+                Membership.stream_id.in_(retired_ids),
+                Membership.valid_to.is_not(None),
+            )
+        )
+    ).all()
+    merge_generation: dict[str, int] = {}
+    for stream_id, valid_to in closed:
+        if valid_to is not None:
+            merge_generation[stream_id] = max(
+                merge_generation.get(stream_id, 0), valid_to
+            )
+    versions = (
+        await session.scalars(
+            select(EvidenceVersion)
+            .where(
+                EvidenceVersion.owner_id == owner_id,
+                EvidenceVersion.source_id.in_(sources),
+            )
+            .execution_options(populate_existing=True)
+        )
+    ).all()
+    by_source: dict[str, list[EvidenceVersion]] = {}
+    for row in versions:
+        by_source.setdefault(row.source_id, []).append(row)
+    for source_id in sources:
+        edge = by_decision[merge_excluded[source_id]]
+        generation = merge_generation.get(edge.parent_id)
+        if generation is None:
+            raise Conflict("excluded source merge proof unavailable")
+        rows = by_source.get(source_id, ())
+        baseline = [
+            row
+            for row in rows
+            if row.valid_from < generation
+            and (row.valid_to is None or row.valid_to >= generation)
+        ]
+        latest = [row for row in rows if row.id == current[source_id].version_id]
+        if (
+            len(baseline) != 1
+            or len(latest) != 1
+            or not _same_versioned_facts(latest[0], baseline[0])
+        ):
+            # The Source link persists for audit, but its current version may
+            # describe a distinct plan. Keep this generation dirty for an
+            # exact-version owner release or renewed exclusion.
+            raise Conflict("excluded source evidence changed; owner review required")
+
+
 async def _locked_state(session: AsyncSession, owner_id: str) -> State:
     # UPDATE, including a no-op, acquires SQLite's writer lock before any
     # identity or decision read. The caller still owns commit or rollback.
@@ -1315,7 +1417,10 @@ async def reconcile(
         for stream in streams
         if stream.status != "merged"
     ]
-    pins, excluded = await _pins(session, owner_id)
+    pins, excluded, merge_excluded = await _pins(session, owner_id)
+    await _guard_corrected_merge_exclusions(
+        session, owner_id, merge_excluded, set(assigned_sources), by_source
+    )
     pins.update(
         await _currency_review_pins(
             session,
