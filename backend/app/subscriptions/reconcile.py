@@ -1072,16 +1072,35 @@ def _combine_owner_merges(
     as_of: date,
 ) -> tuple[Prediction, ...]:
     """Refit a manual merge from canonical purchases before identity matching."""
+    suppressed_keys = {
+        prediction.key
+        for prediction in predictions
+        if set(prediction.evidence_ids) <= excluded
+    }
     grouped: dict[str, list[Prediction]] = {}
     standalone: list[Prediction] = []
     for prediction in predictions:
+        if prediction.key in suppressed_keys:
+            continue
         targets = {pins[source] for source in prediction.evidence_ids if source in pins}
         if len(targets) == 1:
             grouped.setdefault(next(iter(targets)), []).append(prediction)
         else:
             standalone.append(prediction)
     for parts in grouped.values():
-        if len(parts) == 1:
+        part_keys = {part.key for part in parts}
+        if any(
+            set(part.duplicate_keys) - (part_keys | suppressed_keys) for part in parts
+        ):
+            # Another live duplicate remains disputed. A pin cannot silently
+            # erase that warning or its withheld financial projection.
+            standalone.extend(parts)
+            continue
+        if (
+            len(parts) == 1
+            and not excluded.intersection(parts[0].evidence_ids)
+            and not set(parts[0].duplicate_keys).intersection(suppressed_keys)
+        ):
             standalone.extend(parts)
             continue
         ids = {
@@ -1312,11 +1331,7 @@ async def reconcile(
         )
     )
     effective_predictions = _combine_owner_merges(
-        tuple(
-            prediction
-            for prediction in predictions
-            if not set(prediction.evidence_ids) <= excluded
-        ),
+        predictions,
         pins,
         excluded,
         by_source,
