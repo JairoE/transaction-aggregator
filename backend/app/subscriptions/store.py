@@ -95,6 +95,7 @@ async def load_evidence(
 
     The stable source is the detector ID. version_id is only for binding reviews.
     Never join to the mutable transaction cache when reading a historical generation.
+    Retired cards retain posted history while their bank connection remains active.
     """
     evidence = EvidenceVersion
     approval = and_(
@@ -145,7 +146,6 @@ async def load_evidence(
         .where(
             evidence.owner_id == owner_id,
             BankConnection.lifecycle_status == "active",
-            CardAccount.is_active.is_(True),
             evidence.valid_from <= generation,
             or_(evidence.valid_to.is_(None), generation < evidence.valid_to),
         )
