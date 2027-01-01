@@ -19,9 +19,12 @@ from app.subscriptions.models import (
     Stream,
 )
 from app.subscriptions.reconcile import Conflict, apply_decision, reconcile
-from tests.services.test_si_reconcile import add_charge, detected
-
-pytest_plugins = ["tests.services.test_si_reconcile"]
+from tests.services.test_si_reconcile import (
+    add_charge,
+    clear_external_database_url as clear_external_database_url,
+    detected,
+    sample as sample,
+)
 
 AS_OF = date(2026, 2, 10)
 EVEN = ("version-weekly-0", "version-weekly-2", "version-weekly-4")
