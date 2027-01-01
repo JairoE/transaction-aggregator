@@ -956,6 +956,131 @@ async def test_released_plan_correction_cannot_inherit_prior_confirmation(
         ) == (4, 3, 3)
 
 
+@pytest.mark.parametrize(
+    ("merchant", "amount", "confirm", "changed"),
+    [
+        ("Third Vendor", 5000, True, True),
+        ("Different Vendor", 5000, True, True),
+        ("Streamly", 1200, True, True),
+        ("Different Vendor", 1200, True, False),
+        ("Third Vendor", 5000, False, True),
+    ],
+)
+async def test_released_source_disappears_before_reappearing_with_new_facts(
+    database, merchant, amount, confirm, changed
+) -> None:
+    await _merged_corrected(database)
+    async with database.session() as session:
+        await apply_merge_exclusion_release(
+            session, "owner", await _release_command(session)
+        )
+        await session.commit()
+
+    async def drain(generation: int, decision_version: int) -> None:
+        async with database.session() as session:
+            rows = await load_evidence(
+                session, "owner", generation, decision_version=decision_version
+            )
+            await reconcile(
+                session,
+                "owner",
+                generation,
+                DAY,
+                detect(
+                    group(tuple(to_evidence(row) for row in rows), DAY),
+                    DAY,
+                    DetectionConfig(),
+                ),
+            )
+            await session.commit()
+
+    await drain(3, 2)
+    async with database.session() as session:
+        review = (
+            await session.scalars(
+                select(Stream).where(
+                    Stream.owner_id == "owner", Stream.id.not_in(("left", "right"))
+                )
+            )
+        ).one()
+        review_id = review.id
+        if confirm:
+            await apply_decision(
+                session,
+                "owner",
+                DecisionCommand(
+                    stream_id=review.id,
+                    version=review.version,
+                    decision_version=2,
+                    generation=3,
+                    action="confirm",
+                    effective_date=DAY,
+                ),
+            )
+            await session.commit()
+    decision_version = 3 if confirm else 2
+    if confirm:
+        await drain(3, decision_version)
+    async with database.session() as session:
+        for source_id in ("b-1", "b-2", "b-3"):
+            old = await session.get(
+                EvidenceVersion, ("owner", f"corrected-{source_id}")
+            )
+            assert old is not None
+            old.valid_to = 4
+        state = await session.get(State, ("owner", "state"))
+        assert state is not None
+        state.generation = 4
+        await session.commit()
+    await drain(4, decision_version)
+    async with database.session() as session:
+        for source_id in ("b-1", "b-2", "b-3"):
+            old = await session.get(
+                EvidenceVersion, ("owner", f"corrected-{source_id}")
+            )
+            tx = await session.get(Transaction, f"tx-{source_id}")
+            assert old is not None and tx is not None
+            tx.amount_cents = amount
+            session.add(
+                EvidenceVersion(
+                    id=f"returned-{source_id}",
+                    owner_id="owner",
+                    source_id=source_id,
+                    valid_from=5,
+                    connection_id=old.connection_id,
+                    card_id=old.card_id,
+                    institution_id=old.institution_id,
+                    posted_date=old.posted_date,
+                    amount_cents=amount,
+                    currency=old.currency,
+                    currency_source=old.currency_source,
+                    merchant=merchant,
+                    descriptor=merchant.upper(),
+                    category=old.category,
+                    observed_at=OBSERVED + timedelta(days=1),
+                )
+            )
+        state = await session.get(State, ("owner", "state"))
+        assert state is not None
+        state.generation = 5
+        await session.commit()
+    if changed:
+        with pytest.raises(Conflict, match="released source evidence changed"):
+            await drain(5, decision_version)
+    else:
+        await drain(5, decision_version)
+    async with database.session() as session:
+        state = await session.get(State, ("owner", "state"))
+        review = await session.get(Stream, ("owner", review_id))
+        canonical = await session.get(Stream, ("owner", "left"))
+        assert state is not None and review is not None and canonical is not None
+        assert state.processed_generation == (4 if changed else 5)
+        assert state.decision_version == decision_version
+        assert canonical.expected_cents == 1200
+        if not changed:
+            assert review.expected_cents == (1200 if confirm else None)
+
+
 async def test_late_merge_release_failure_rolls_back_if_caller_commits(
     database,
 ) -> None:

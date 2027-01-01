@@ -1726,25 +1726,43 @@ async def reconcile(
     pins, excluded, merge_excluded, manually_assigned, released = await _pins(
         session, owner_id
     )
+    released_baselines: dict[int, dict[str, EvidenceRow]] = {}
     # A release keeps the old Membership interval for audit. It no longer
     # claims the merge survivor's identity; a new review stream may own it.
     for source_id, old_survivor in released.items():
         if old_survivor in prior_sources:
             prior_sources[old_survivor].discard(source_id)
-        member = membership_by_source.get(source_id)
-        if (
-            member is not None
-            and member.stream_id != old_survivor
-            and member.valid_from <= prior_generation
-            and source_id in history_by_source
-            and source_id in by_source
-            and not _same_versioned_facts(
-                history_by_source[source_id], by_source[source_id]
-            )
+        # The immediately preceding generation may contain no source at all.
+        # Bind the released choice to the last reviewed Membership instead;
+        # the pre-merge retired stream is not a reviewed release baseline.
+        reviewed = [
+            row
+            for row in all_memberships
+            if row.source_id == source_id
+            and row.stream_id != old_survivor
+            and row.valid_from <= prior_generation
+            and (review_stream := stream_by_id.get(row.stream_id)) is not None
+            and review_stream.status != "merged"
+        ]
+        if not reviewed or source_id not in by_source:
+            continue
+        baseline_generation = max(row.valid_from for row in reviewed)
+        if baseline_generation not in released_baselines:
+            released_baselines[baseline_generation] = {
+                row.source_id: row
+                for row in await load_evidence(
+                    session,
+                    owner_id,
+                    baseline_generation,
+                    decision_version=state.decision_version,
+                )
+            }
+        baseline = released_baselines[baseline_generation].get(source_id)
+        if baseline is None or not _same_versioned_facts(
+            baseline, by_source[source_id]
         ):
-            # Once a release has drained into a new stream, another bank
-            # correction needs its own choice. Its prior confirmation cannot
-            # silently authorize the corrected charge or restore a duplicate.
+            # A later correction, including one after disappearance, needs an
+            # exact owner choice before old review consent can count its money.
             raise Conflict("released source evidence changed")
     prior_expected = _prior_detected_expected(
         prior_evidence, prior_day, state.config_version or "1"
