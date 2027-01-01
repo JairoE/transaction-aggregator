@@ -416,9 +416,7 @@ async def test_corrected_source_keeps_its_child_and_loses_unsafe_money(
 
 
 @pytest.mark.asyncio
-async def test_unassigned_future_source_does_not_reunite_split_children(
-    sample, database
-):
+async def test_unique_future_source_joins_only_its_split_child(sample, database):
     created = await _seed_weekly(sample)
     async with database.session() as session:
         await apply_decision(session, "a", _command(created))
@@ -432,18 +430,13 @@ async def test_unassigned_future_source_does_not_reunite_split_children(
         state.generation = 3
         await session.commit()
     async with database.session() as session:
-        with pytest.raises(Conflict, match="uncertain future source"):
-            await reconcile(
-                session,
-                "a",
-                3,
-                date(2026, 2, 17),
-                await detected(session, 3, date(2026, 2, 17)),
-            )
+        predictions = await detected(session, 3, date(2026, 2, 17))
+        assert len(predictions) == 1
+        await reconcile(session, "a", 3, date(2026, 2, 17), predictions)
         await session.commit()
     async with database.session() as session:
         state = await session.scalar(select(State).where(State.owner_id == "a"))
-        assert (state.generation, state.processed_generation) == (3, 2)
+        assert (state.generation, state.processed_generation) == (3, 3)
         assert await _count(session, Stream) == 2
         members = (
             await session.scalars(
@@ -452,8 +445,164 @@ async def test_unassigned_future_source_does_not_reunite_split_children(
                 )
             )
         ).all()
-        assert len(members) == 6
-        assert "weekly-new" not in {row.source_id for row in members}
+        assert len(members) == 7
+        assert len({row.source_id for row in members}) == 7
+        assert {row.source_id: row.stream_id for row in members}[
+            "weekly-new"
+        ] == created.id
+        retained = await session.get(Stream, ("a", created.id))
+        assert retained.expected_cents == 1200
+        assert retained.next_date == date(2026, 3, 2)
+        assert await _count(session, Assignment) == 6
+        assert await _count(session, Decision) == 2
+        await reconcile(
+            session,
+            "a",
+            3,
+            date(2026, 2, 17),
+            await detected(session, 3, date(2026, 2, 17)),
+        )
+        await session.commit()
+    async with database.session() as session:
+        members = (
+            await session.scalars(
+                select(Membership).where(
+                    Membership.owner_id == "a", Membership.valid_to.is_(None)
+                )
+            )
+        ).all()
+        assert len(members) == 7
+        assert {row.source_id: row.stream_id for row in members}[
+            "weekly-new"
+        ] == created.id
+
+
+@pytest.mark.asyncio
+async def test_corrected_auto_routed_source_stays_with_money_null_child(
+    sample, database
+):
+    created = await _seed_weekly(sample)
+    async with database.session() as session:
+        children = await apply_decision(session, "a", _command(created))
+        await session.commit()
+    async with database.session() as session:
+        await reconcile(session, "a", 2, AS_OF, await detected(session, 2, AS_OF))
+        await session.commit()
+    async with database.session() as session:
+        await add_charge(session, "weekly-new", date(2026, 2, 16), start=3)
+        state = await session.scalar(select(State).where(State.owner_id == "a"))
+        state.generation = 3
+        await session.commit()
+    cutoff = date(2026, 2, 17)
+    async with database.session() as session:
+        await reconcile(session, "a", 3, cutoff, await detected(session, 3, cutoff))
+        await session.commit()
+    async with database.session() as session:
+        prior = await session.get(EvidenceVersion, ("a", "version-weekly-new"))
+        prior.valid_to = 4
+        session.add(
+            EvidenceVersion(
+                owner_id="a",
+                id="corrected-weekly-new",
+                source_id="weekly-new",
+                valid_from=4,
+                connection_id=prior.connection_id,
+                card_id=prior.card_id,
+                institution_id=prior.institution_id,
+                posted_date=prior.posted_date,
+                amount_cents=prior.amount_cents,
+                currency=prior.currency,
+                currency_source=prior.currency_source,
+                merchant_id="entity-other",
+                merchant="Other",
+                descriptor="Other",
+                category=prior.category,
+                observed_at=prior.observed_at,
+            )
+        )
+        state = await session.scalar(select(State).where(State.owner_id == "a"))
+        state.generation = 4
+        await session.commit()
+    async with database.session() as session:
+        await reconcile(session, "a", 4, cutoff, await detected(session, 4, cutoff))
+        await session.commit()
+    async with database.session() as session:
+        source = await session.scalar(
+            select(Membership).where(
+                Membership.owner_id == "a",
+                Membership.source_id == "weekly-new",
+                Membership.valid_to.is_(None),
+            )
+        )
+        assert source.stream_id == created.id
+        retained = await session.get(Stream, ("a", created.id))
+        other = await session.get(Stream, ("a", children[1].id))
+        assert retained.expected_cents is None and retained.next_date is None
+        assert other.expected_cents == 1200
+        assert await _count(session, Assignment) == 6
+
+
+@pytest.mark.asyncio
+async def test_future_source_outside_both_split_phases_stays_unassigned(
+    sample, database
+):
+    created = await _seed_weekly(sample)
+    async with database.session() as session:
+        await apply_decision(session, "a", _command(created))
+        await session.commit()
+    async with database.session() as session:
+        await reconcile(session, "a", 2, AS_OF, await detected(session, 2, AS_OF))
+        await session.commit()
+    async with database.session() as session:
+        await add_charge(session, "ambiguous-new", date(2026, 2, 19), start=3)
+        state = await session.scalar(select(State).where(State.owner_id == "a"))
+        state.generation = 3
+        await session.commit()
+    async with database.session() as session:
+        predictions = await detected(session, 3, date(2026, 2, 20))
+        assert len(predictions) == 1
+        with pytest.raises(Conflict, match="uncertain future source"):
+            await reconcile(session, "a", 3, date(2026, 2, 20), predictions)
+        await session.commit()
+    async with database.session() as session:
+        state = await session.scalar(select(State).where(State.owner_id == "a"))
+        assert (state.generation, state.processed_generation) == (3, 2)
+        assert (
+            await session.scalar(
+                select(Membership).where(
+                    Membership.owner_id == "a",
+                    Membership.source_id == "ambiguous-new",
+                    Membership.valid_to.is_(None),
+                )
+            )
+            is None
+        )
+
+
+@pytest.mark.asyncio
+async def test_two_new_same_slot_charges_cannot_auto_join_split_child(sample, database):
+    created = await _seed_weekly(sample)
+    async with database.session() as session:
+        await apply_decision(session, "a", _command(created))
+        await session.commit()
+    async with database.session() as session:
+        await reconcile(session, "a", 2, AS_OF, await detected(session, 2, AS_OF))
+        await session.commit()
+    async with database.session() as session:
+        await add_charge(session, "duplicate-new-a", date(2026, 2, 16), start=3)
+        await add_charge(session, "duplicate-new-b", date(2026, 2, 16), start=3)
+        state = await session.scalar(select(State).where(State.owner_id == "a"))
+        state.generation = 3
+        await session.commit()
+    cutoff = date(2026, 2, 17)
+    async with database.session() as session:
+        with pytest.raises(Conflict, match="uncertain future source"):
+            await reconcile(session, "a", 3, cutoff, await detected(session, 3, cutoff))
+        await session.commit()
+    async with database.session() as session:
+        state = await session.scalar(select(State).where(State.owner_id == "a"))
+        assert (state.generation, state.processed_generation) == (3, 2)
+        assert await _count(session, Assignment) == 6
 
 
 @pytest.mark.asyncio
