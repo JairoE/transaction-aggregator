@@ -88,13 +88,14 @@ def test_currency_isolation_legacy_review_and_credit_order():
         charge("e", currency="EUR"),
         charge("v", 2, currency_source="owner_confirmed"),
         charge("l", currency_source="legacy_unknown"),
+        charge("n", 3, currency_source="legacy_unknown", currency=None),
         charge("m", currency_source="missing", currency=None),
         charge("j", currency="JPY"),
         charge("r", amount=-100),
         charge("q", amount=-200),
     ]
     result = group(rows, END)
-    assert tracks(result) == {("u", "v"), ("e",), ("l",)}
+    assert tracks(result) == {("u", "v"), ("e",), ("l", "n")}
     assert "legacy_unknown" in codes(next(c for c in result.groups if c.key == "l"))
     assert tuple(row.id for row in result.credits) == ("q", "r")
     assert result.excluded == (

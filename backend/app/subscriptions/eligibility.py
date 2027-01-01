@@ -39,7 +39,10 @@ def to_evidence(row: EvidenceRow) -> Evidence:
 
 def currency_bucket(row: Evidence) -> str | None:
     """A legacy bucket permits review only. Never pass it to Money."""
-    if row.currency_source == CurrencySource.LEGACY_UNKNOWN and row.currency == "USD":
+    if row.currency_source == CurrencySource.LEGACY_UNKNOWN and row.currency in (
+        None,
+        "USD",
+    ):
         return "legacy_unknown"
     if row.currency_source in (CurrencySource.EXPLICIT, CurrencySource.OWNER_CONFIRMED):
         if is_supported_currency(row.currency):

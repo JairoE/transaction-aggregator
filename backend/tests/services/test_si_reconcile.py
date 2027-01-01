@@ -1281,6 +1281,7 @@ async def add_charge(
     start=1,
     card_id="card-a",
     currency_source="explicit",
+    currency="USD",
     merchant="Studio",
     merchant_id="entity-studio",
 ):
@@ -1316,7 +1317,7 @@ async def add_charge(
             institution_id="institution",
             posted_date=day,
             amount_cents=amount,
-            currency="USD",
+            currency=currency,
             currency_source=currency_source,
             merchant_id=merchant_id,
             merchant=merchant,
@@ -1372,6 +1373,154 @@ async def detected(session, generation, as_of=DAY):
         for row in rows
     )
     return detect(group(evidence, as_of), as_of, DetectionConfig())
+
+
+async def test_null_legacy_orphan_keeps_review_stream_until_exact_version_approval(
+    sample, database
+):
+    for month in (1, 2, 3):
+        await add_charge(
+            sample,
+            f"legacy-{month}",
+            date(2026, month, 5),
+            currency=None,
+            currency_source="legacy_unknown",
+        )
+    card = await sample.get(CardAccount, "card-a")
+    card.is_active = False  # An active bank retains a retired card's history.
+    await sample.flush()
+
+    (unreviewed,) = await detected(sample, 1)
+    assert unreviewed.evidence_ids == (
+        "legacy-1",
+        "legacy-2",
+        "legacy-3",
+    )
+    assert unreviewed.frequency is Frequency.MONTHLY
+    assert unreviewed.expected is None and unreviewed.next_date is None
+    (created,) = await reconcile(sample, "a", 1, DAY, (unreviewed,))
+    assert await sample.scalar(select(func.count()).select_from(Membership)) == 3
+    assert (await sample.get(Stream, ("a", created.id))).expected_cents is None
+    assert (
+        await sample.scalar(
+            select(func.count()).select_from(Stream).where(Stream.owner_id == "b")
+        )
+        == 0
+    )
+    await sample.commit()
+
+    async with database.session() as session:
+        (edited,) = await apply_decision(
+            session,
+            "a",
+            DecisionCommand(
+                created.id,
+                created.version,
+                0,
+                1,
+                "edit",
+                DAY,
+                name="My Studio",
+                expected=Money("USD", 1800),
+            ),
+        )
+        await session.commit()
+    async with database.session() as session:
+        (still_uncertain,) = await detected(session, 1)
+        assert still_uncertain.expected is None
+        (current,) = await reconcile(session, "a", 1, DAY, (still_uncertain,))
+        stream = await session.get(Stream, ("a", created.id))
+        assert current.id == created.id and stream.expected_cents is None
+        assert stream.next_date is None
+        await session.commit()
+
+    versions = tuple(f"version-legacy-{month}" for month in (1, 2, 3))
+    async with database.session() as session:
+        (reviewed,) = await apply_decision(
+            session,
+            "a",
+            DecisionCommand(
+                created.id,
+                current.version,
+                edited.decision_version,
+                1,
+                "confirm_currency",
+                DAY,
+                evidence_version_ids=versions,
+                currency="USD",
+            ),
+        )
+        assert reviewed.id == created.id and reviewed.decision_version == 2
+        assert (await session.get(Stream, ("a", created.id))).next_date is None
+        await session.commit()
+
+    async with database.session() as session:
+        before = await load_evidence(session, "a", 1, decision_version=1)
+        approved = await load_evidence(session, "a", 1, decision_version=2)
+        assert {row.currency_source for row in before} == {"legacy_unknown"}
+        assert {row.currency for row in before} == {None}
+        assert {row.version_id for row in approved} == set(versions)
+        assert {row.currency_source for row in approved} == {"owner_confirmed"}
+        (supported,) = await detected(session, 1)
+        assert supported.key == unreviewed.key
+        assert supported.evidence_ids == unreviewed.evidence_ids
+        assert supported.expected == Money("USD", 1200)
+        (same,) = await reconcile(session, "a", 1, DAY, (supported,))
+        stream = await session.get(Stream, ("a", created.id))
+        assert same.id == created.id
+        assert stream.expected_cents == 1800  # Owner edit now has currency proof.
+        assert stream.expected_currency == "USD"
+        assert stream.next_date == date(2026, 4, 5)
+        assert await session.scalar(select(func.count()).select_from(Stream)) == 1
+        assert await session.scalar(select(func.count()).select_from(Membership)) == 3
+        assert await session.scalar(select(func.count()).select_from(Decision)) == 2
+        await session.commit()
+
+    async with database.session() as session:
+        old = await session.get(EvidenceVersion, ("a", versions[0]))
+        old.valid_to = 2
+        await session.flush()
+        session.add(
+            EvidenceVersion(
+                owner_id="a",
+                id="corrected-legacy-1",
+                source_id="legacy-1",
+                connection_id="bank-a",
+                card_id="card-a",
+                institution_id="institution",
+                posted_date=date(2026, 1, 5),
+                amount_cents=1200,
+                currency=None,
+                currency_source="legacy_unknown",
+                merchant_id="entity-studio",
+                merchant="Studio",
+                descriptor="Studio",
+                observed_at=OBSERVED + timedelta(hours=1),
+                valid_from=2,
+            )
+        )
+        state = await session.scalar(select(State).where(State.owner_id == "a"))
+        assert state is not None
+        state.generation = 2
+        await session.commit()
+    async with database.session() as session:
+        changed = await load_evidence(session, "a", 2, decision_version=2)
+        first = next(row for row in changed if row.source_id == "legacy-1")
+        assert first.version_id == "corrected-legacy-1"
+        assert first.currency is None and first.currency_source == "legacy_unknown"
+        assert {
+            row.currency_source for row in changed if row.source_id != "legacy-1"
+        } == {"owner_confirmed"}
+        affected = [
+            item
+            for item in await detected(session, 2)
+            if "legacy-1" in item.evidence_ids
+        ]
+        assert affected and all(item.expected is None for item in affected)
+        bank = await session.get(BankConnection, "bank-a")
+        bank.lifecycle_status = "removed"
+        await session.flush()
+        assert await load_evidence(session, "a", 2, decision_version=2) == []
 
 
 async def test_repeated_reconciliation_keeps_one_identity_and_no_new_decisions(sample):

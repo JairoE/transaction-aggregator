@@ -122,12 +122,14 @@ def test_conflicts_are_quarantined_without_order_dependence(rows):
     ("currency", "source", "expected"),
     [
         ("USD", "legacy_unknown", "legacy_unknown"),
+        (None, "legacy_unknown", "legacy_unknown"),
         ("USD", "owner_confirmed", "USD"),
         ("EUR", "explicit", "EUR"),
         ("JPY", "explicit", None),
         ("CAD", "legacy_unknown", None),
         ("USD", "missing", None),
         ("USD", "unsupported", None),
+        (None, "explicit", None),
         (None, "missing", None),
     ],
 )
