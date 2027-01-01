@@ -96,6 +96,10 @@ class DecisionSettings:
     # Keep classification confirmation for posted history while a conflicting
     # cadence edit waits for its own explicit forecast confirmation.
     cadence_confirmation_pending: bool = False
+    # A bare confirmed flag recognizes posted history but cannot authorize a
+    # forecast without cadence provenance. The last explicit confirm binds
+    # the cadence that was projectable at that time.
+    confirmed_frequency: Frequency | None = None
 
 
 def next_settings(
@@ -121,6 +125,7 @@ def next_settings(
             confirmed=True,
             dismissed=False,
             cadence_confirmation_pending=False,
+            confirmed_frequency=frequency,
         )
     elif command.action == "dismiss":
         result = replace(current, dismissed=True)
@@ -145,7 +150,7 @@ def next_settings(
             frequency = Frequency(command.frequency) if command.frequency else None
         chosen_frequency = frequency or (prediction.frequency if prediction else None)
         cadence_confirmation_pending = current.cadence_confirmation_pending or bool(
-            current.confirmed and chosen_frequency != previous_frequency
+            chosen_frequency != previous_frequency
         )
         expected = current.expected
         if command.expected is not UNSET:

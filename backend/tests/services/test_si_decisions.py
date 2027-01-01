@@ -104,6 +104,41 @@ def test_cadence_edit_requires_fresh_confirmation_without_losing_classification(
     assert reconfirmed.confirmed and not reconfirmed.cadence_confirmation_pending
 
 
+def test_unconfirmed_cadence_edit_waits_for_its_own_confirmation():
+    p = prediction()
+    original = DecisionSettings("stream")
+    renamed = next_settings(original, command("edit", name="My service"), p)
+    same_cadence = next_settings(
+        renamed,
+        command("edit", decision_version=renamed.version, frequency=Frequency.MONTHLY),
+        p,
+    )
+    assert not renamed.cadence_confirmation_pending
+    assert not same_cadence.cadence_confirmation_pending
+
+    edited = next_settings(
+        same_cadence,
+        command(
+            "edit", decision_version=same_cadence.version, frequency=Frequency.WEEKLY
+        ),
+        p,
+    )
+    assert not edited.confirmed
+    assert edited.cadence_confirmation_pending
+    amount = next_settings(
+        edited,
+        command("edit", decision_version=edited.version, expected=Money("USD", 1300)),
+        p,
+    )
+    assert amount.cadence_confirmation_pending
+    confirmed = next_settings(
+        amount,
+        command("confirm", decision_version=amount.version),
+        p,
+    )
+    assert confirmed.confirmed and not confirmed.cadence_confirmation_pending
+
+
 def test_dismiss_restore_and_cancel_preserve_previous_corrections():
     original = DecisionSettings(
         "stream", name="Manual", expected=Money("USD", 1800), confirmed=True
@@ -157,7 +192,7 @@ def test_historical_resolution_preserves_evidence_and_excludes_conflicts():
     p = prediction()
     link = Link("stream", p.key, p.evidence_ids, date(2026, 3, 5), DAY)
     assert not resolve((p,), (), (link,), DAY)[0].included
-    confirmed = DecisionSettings("stream", 1, DAY, confirmed=True)
+    confirmed = next_settings(DecisionSettings("stream"), command("confirm"), p)
     accepted = resolve((p,), (confirmed,), (link,), DAY)[0]
     assert accepted.included and accepted.historically_recognized
     assert accepted.expected == Money("USD", 1200)
@@ -179,6 +214,7 @@ def test_historical_resolution_preserves_evidence_and_excludes_conflicts():
         frequency=Frequency.SEMIANNUAL,
         expected=Money("USD", 1800),
         confirmed=True,
+        confirmed_frequency=Frequency.SEMIANNUAL,
     )
     revised = resolve((p,), (changed,), (link,), DAY)[0]
     assert revised.included and revised.next_date == date(2026, 7, 5)

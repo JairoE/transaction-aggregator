@@ -143,7 +143,11 @@ def test_past_due_slot_is_never_rolled_forward_while_inside_jitter():
 
 def test_confirmed_probable_bill_is_projectable_but_card_payment_is_not():
     probable_bill = prediction(confidence=Confidence.PROBABLE, kind=StreamKind.BILL)
-    confirmed = DecisionSettings("stable", 1, date(2026, 3, 10), confirmed=True)
+    confirmed = next_settings(
+        DecisionSettings("stable"),
+        DecisionCommand("stable", 0, 0, 1, "confirm", date(2026, 3, 10)),
+        probable_bill,
+    )
     (accepted,) = resolve((probable_bill,), (confirmed,), (link(),), date(2026, 3, 10))
     assert accepted.included and accepted.historically_recognized
     card = prediction(kind=StreamKind.CARD_PAYMENT)
@@ -249,6 +253,7 @@ def test_manual_frequency_override_uses_original_anchor_for_next_slot():
         frequency=Frequency.SEMIANNUAL,
         expected=Money("USD", 1800),
         confirmed=True,
+        confirmed_frequency=Frequency.SEMIANNUAL,
     )
     (resolved,) = resolve((prediction(),), (changed,), (link(),), date(2026, 3, 10))
     assert resolved.included
@@ -274,6 +279,7 @@ def test_confirmed_cadence_override_uses_chosen_deadlines(
         frequency=Frequency.SEMIANNUAL,
         expected=Money("USD", 1800),
         confirmed=True,
+        confirmed_frequency=Frequency.SEMIANNUAL,
     )
     (resolved,) = resolve(
         (prediction(),), (changed,), (link(covered_through=as_of),), as_of
@@ -347,6 +353,107 @@ def test_unconfirmed_cadence_edit_counts_covered_slots_on_chosen_frequency():
     assert resolved.historically_recognized
     assert not resolved.included
     assert resolved.next_date is None
+
+
+def test_unconfirmed_cadence_edit_cannot_use_coincidentally_aligned_last_charge():
+    as_of = date(2026, 3, 10)
+    rows = (
+        posting("jan", date(2026, 1, 5)),
+        posting("feb", date(2026, 2, 5)),
+        posting("mar", date(2026, 3, 2)),
+    )
+    (detected,) = detect(group(rows, as_of), as_of, DetectionConfig())
+    assert detected.confidence is Confidence.HIGH
+    assert detected.frequency is Frequency.MONTHLY
+    stream = Link(
+        "stable", detected.key, detected.evidence_ids, date(2026, 3, 2), as_of
+    )
+    edited = next_settings(
+        DecisionSettings("stable"),
+        DecisionCommand(
+            "stable", 0, 0, 1, "edit", date(2026, 3, 3), frequency=Frequency.WEEKLY
+        ),
+        detected,
+    )
+    (pending,) = resolve((detected,), (edited,), (stream,), as_of)
+    assert not edited.confirmed and edited.cadence_confirmation_pending
+    assert pending.lifecycle is Lifecycle.ACTIVE
+    assert pending.historically_recognized
+    assert not pending.included and pending.next_date is None
+
+    confirmed = next_settings(
+        edited,
+        DecisionCommand("stable", 0, edited.version, 1, "confirm", as_of),
+        detected,
+    )
+    (accepted,) = resolve((detected,), (confirmed,), (stream,), as_of)
+    assert accepted.historically_recognized and accepted.included
+    assert accepted.next_date == date(2026, 3, 16)
+
+
+def test_direct_unconfirmed_cadence_override_cannot_project():
+    choice = DecisionSettings("stable", 1, date(2026, 3, 3), frequency=Frequency.WEEKLY)
+    (resolved,) = resolve(
+        (prediction(),),
+        (choice,),
+        (link(last_posted=date(2026, 3, 2)),),
+        date(2026, 3, 10),
+    )
+    assert resolved.lifecycle is Lifecycle.ACTIVE
+    assert resolved.historically_recognized
+    assert not resolved.included and resolved.next_date is None
+
+
+def test_bare_confirmed_flag_retains_history_but_has_no_forecast_proof():
+    choice = DecisionSettings("stable", 1, date(2026, 3, 10), confirmed=True)
+    (resolved,) = resolve((prediction(),), (choice,), (link(),), date(2026, 3, 10))
+    assert resolved.historically_recognized
+    assert not resolved.included and resolved.next_date is None
+
+
+def test_prior_confirmation_does_not_follow_corrected_prediction_to_new_cadence():
+    before = (
+        posting("a", date(2026, 1, 5)),
+        posting("b", date(2026, 2, 5)),
+    )
+    after = (
+        posting("a", date(2026, 3, 2)),
+        posting("b", date(2026, 3, 9)),
+    )
+    (monthly,) = detect(
+        group(before, date(2026, 2, 10)), date(2026, 2, 10), DetectionConfig()
+    )
+    (weekly,) = detect(
+        group(after, date(2026, 3, 10)), date(2026, 3, 10), DetectionConfig()
+    )
+    assert monthly.key == weekly.key
+    assert monthly.confidence is weekly.confidence is Confidence.PROBABLE
+    assert monthly.frequency is Frequency.MONTHLY
+    assert weekly.frequency is Frequency.WEEKLY
+
+    confirmed_monthly = next_settings(
+        DecisionSettings("stable"),
+        DecisionCommand("stable", 0, 0, 1, "confirm", date(2026, 2, 10)),
+        monthly,
+    )
+    stream = Link(
+        "stable", weekly.key, weekly.evidence_ids, date(2026, 3, 9), date(2026, 3, 10)
+    )
+    (drifted,) = resolve((weekly,), (confirmed_monthly,), (stream,), date(2026, 3, 10))
+    assert drifted.lifecycle is Lifecycle.ACTIVE
+    assert drifted.historically_recognized
+    assert not drifted.included and drifted.next_date is None
+
+    confirmed_weekly = next_settings(
+        confirmed_monthly,
+        DecisionCommand(
+            "stable", 0, confirmed_monthly.version, 1, "confirm", date(2026, 3, 10)
+        ),
+        weekly,
+    )
+    (restored,) = resolve((weekly,), (confirmed_weekly,), (stream,), date(2026, 3, 10))
+    assert restored.historically_recognized and restored.included
+    assert restored.next_date == date(2026, 3, 16)
 
 
 def test_confirmed_monthly_then_weekly_edit_needs_fresh_confirmation():

@@ -119,6 +119,23 @@ def _latest_slot_on_or_before(
     return latest
 
 
+def _needs_cadence_confirmation(
+    choice: DecisionSettings | None,
+    prediction: Prediction | None,
+    frequency: Frequency | None,
+) -> bool:
+    """Require proof for manual or detector cadence changes before forecasting."""
+    if choice is None or prediction is None:
+        return False
+    if choice.cadence_confirmation_pending:
+        return True
+    if choice.confirmed:
+        # A legacy or directly constructed confirmed flag has no cadence
+        # provenance. It still recognizes posted spend, but cannot project.
+        return choice.confirmed_frequency != frequency
+    return choice.frequency is not None and choice.frequency != prediction.frequency
+
+
 def resolve(
     predictions: Sequence[Prediction],
     decisions: Sequence[DecisionSettings],
@@ -252,7 +269,7 @@ def resolve(
             historical
             and status is Lifecycle.ACTIVE
             and aligned
-            and not (choice and choice.cadence_confirmation_pending)
+            and not _needs_cadence_confirmation(choice, prediction, frequency)
         )
         next_date = None
         if included and prediction and frequency:
