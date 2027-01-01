@@ -31,9 +31,14 @@ from .decision_store import (
     _slot_index,
     _split_prediction,
     apply_decision as _apply_decision,
+    apply_split_source_resolution as _apply_split_source_resolution,
     settings_from_row,
 )
-from .decisions import DecisionCommand, DecisionSettings
+from .decisions import (
+    DecisionCommand,
+    DecisionSettings,
+    SplitSourceResolutionCommand,
+)
 from .detection import ALGORITHM_VERSION, DetectionConfig, Prediction, detect
 from .grouping import Candidate, group
 from .lifecycle import LifecycleEvidence, lifecycle
@@ -1347,10 +1352,77 @@ def _unique_future_split_target(
     return compatible[0] if len(compatible) == 1 else None
 
 
+def _proved_split_slot_replacement(
+    source: EvidenceRow,
+    target_id: str,
+    prior_rows: list[EvidenceRow],
+    excluded_prior_targets: dict[str, str],
+    by_source: dict[str, EvidenceRow],
+    as_of: date,
+    algorithm_version: str,
+    config_version: str,
+) -> bool:
+    """Use an excluded prior purchase only as proof of one canonical slot."""
+    removed = [
+        by_source[source_id]
+        for source_id, prior_target in excluded_prior_targets.items()
+        if prior_target == target_id and source_id in by_source
+    ]
+    if len(removed) != 1 or len(prior_rows) < 2:
+        return False
+    old = removed[0]
+    prior_merchant = _merchant_key((*prior_rows, old))
+    if prior_merchant is None:
+        return False
+    previous = _split_prediction(
+        "split-replaced-prior",
+        (*prior_rows, old),
+        as_of,
+        algorithm_version,
+        config_version,
+    )
+    if (
+        previous.expected is None
+        or previous.frequency is None
+        or previous.anchor is None
+    ):
+        return False
+    old_slot = _slot_index(previous.anchor, previous.frequency, old.posted_date)
+    if (
+        old_slot is None
+        or _slot_index(previous.anchor, previous.frequency, source.posted_date)
+        != old_slot
+        or old.card_id != source.card_id
+        or source.amount_cents <= 0
+        or source.currency != previous.expected.currency
+        or source.currency_source not in ("explicit", "owner_confirmed")
+        or _merchant_key((*prior_rows, old, source)) != prior_merchant
+    ):
+        return False
+    delta = abs(source.amount_cents - previous.expected.cents)
+    if delta > 50 and delta * 20 > previous.expected.cents:
+        return False
+    current = _split_prediction(
+        "split-replaced-current",
+        (*prior_rows, source),
+        as_of,
+        algorithm_version,
+        config_version,
+    )
+    return bool(
+        current.expected is not None
+        and current.frequency == previous.frequency
+        and current.anchor == previous.anchor
+        and current.expected.currency == previous.expected.currency
+    )
+
+
 def _partition_owner_splits(
     predictions: Sequence[Prediction],
     pins: dict[str, str],
     excluded: set[str],
+    explicit_new_pins: set[str],
+    excluded_prior_targets: dict[str, str],
     by_source: dict[str, EvidenceRow],
     as_of: date,
     split_families: tuple[frozenset[str], ...],
@@ -1371,6 +1443,7 @@ def _partition_owner_splits(
         if not targets or (
             len(targets) == 1
             and (not future_sources or not targets.intersection(split_targets))
+            and not explicit_new_pins.intersection(prediction.evidence_ids)
         ):
             result.append(prediction)
             continue
@@ -1380,6 +1453,10 @@ def _partition_owner_splits(
             or prediction.algorithm_version != ALGORITHM_VERSION
             or excluded.intersection(prediction.evidence_ids)
             or prediction.duplicate_keys
+            or (
+                explicit_new_pins.intersection(prediction.evidence_ids)
+                and len(related) != 1
+            )
         ):
             raise Conflict("split has uncertain future source or duplicate")
         if future_sources:
@@ -1407,7 +1484,9 @@ def _partition_owner_splits(
                     raise Conflict("split has uncertain future source or duplicate")
                 pins[source_id] = target_id
                 pinned_rows[target_id].append(by_source[source_id])
-        if len(targets) == 1:
+        if len(targets) == 1 and not explicit_new_pins.intersection(
+            prediction.evidence_ids
+        ):
             result.append(prediction)
             continue
         for target_id in sorted(targets):
@@ -1416,16 +1495,88 @@ def _partition_owner_splits(
                 for source_id in prediction.evidence_ids
                 if pins[source_id] == target_id
             )
-            result.append(
-                _split_prediction(
-                    f"{prediction.key}:owner-split:{target_id}",
-                    rows,
-                    as_of,
-                    prediction.algorithm_version,
-                    prediction.config_version,
-                )
+            fitted = _split_prediction(
+                f"{prediction.key}:owner-split:{target_id}",
+                rows,
+                as_of,
+                prediction.algorithm_version,
+                prediction.config_version,
             )
+            chosen = explicit_new_pins.intersection(fitted.evidence_ids)
+            if chosen:
+                previous = {
+                    child_id: [
+                        by_source[source_id]
+                        for source_id, child_id_for_source in pins.items()
+                        if child_id_for_source == child_id
+                        and source_id in by_source
+                        and source_id not in explicit_new_pins
+                    ]
+                    for child_id in related[0]
+                }
+                for source_id in sorted(chosen):
+                    proved = _unique_future_split_target(
+                        by_source[source_id],
+                        previous,
+                        as_of,
+                        prediction.algorithm_version,
+                        prediction.config_version,
+                    )
+                    if proved != target_id and not _proved_split_slot_replacement(
+                        by_source[source_id],
+                        target_id,
+                        previous[target_id],
+                        excluded_prior_targets,
+                        by_source,
+                        as_of,
+                        prediction.algorithm_version,
+                        prediction.config_version,
+                    ):
+                        fitted = replace(
+                            fitted,
+                            confidence=Confidence.POSSIBLE,
+                            expected=None,
+                            next_date=None,
+                            reasons=fitted.reasons + (Reason("identity_conflict"),),
+                        )
+                        break
+                    previous[target_id].append(by_source[source_id])
+            result.append(fitted)
     return tuple(sorted(result, key=lambda item: item.key))
+
+
+def _refit_after_split_exclusions(
+    predictions: Sequence[Prediction],
+    evidence: Sequence[EvidenceRow],
+    excluded: set[str],
+    pins: dict[str, str],
+    prior_family_sources: set[str],
+    active_split_ids: set[str],
+    as_of: date,
+) -> tuple[Prediction, ...]:
+    """Re-detect raw facts after an explicit split exclusion removes a charge."""
+    affected = any(
+        excluded.intersection(part.evidence_ids)
+        and (set(part.evidence_ids) & (set(pins) | prior_family_sources))
+        for part in predictions
+    )
+    if not affected:
+        return tuple(predictions)
+    if not active_split_ids or not predictions:
+        raise Conflict("split exclusion has no live family")
+    revision = {(part.algorithm_version, part.config_version) for part in predictions}
+    if len(revision) != 1 or next(iter(revision))[0] != ALGORITHM_VERSION:
+        raise Conflict("split exclusion needs current detection revision")
+    _, config_version = next(iter(revision))
+    config = DetectionConfig(version=config_version)
+    posted = tuple(_evidence(row) for row in evidence if row.posted_date <= as_of)
+    canonical = detect(group(posted, as_of), as_of, config)
+    if tuple(sorted(canonical, key=lambda item: item.key)) != tuple(
+        sorted(predictions, key=lambda item: item.key)
+    ):
+        raise Conflict("split exclusion needs current raw predictions")
+    remaining = tuple(row for row in posted if row.id not in excluded)
+    return detect(group(remaining, as_of), as_of, config)
 
 
 async def _locked_state(session: AsyncSession, owner_id: str) -> State:
@@ -1668,11 +1819,39 @@ async def reconcile(
             # A prior successful automatic continuation is a local identity
             # hint, not a manual Assignment. Keep its child on a correction.
             pins[source_id] = membership.stream_id
+    explicit_new_pins = {
+        source_id
+        for source_id in manually_assigned
+        if source_id in pins
+        and source_id not in membership_by_source
+        and pins[source_id] in active_split_ids
+    }
+    split_members = {
+        source_id
+        for source_id, membership in membership_by_source.items()
+        if membership.stream_id in active_split_ids
+    }
+    excluded_prior_targets = {
+        source_id: membership.stream_id
+        for source_id, membership in membership_by_source.items()
+        if source_id in excluded and membership.stream_id in active_split_ids
+    }
+    split_inputs = _refit_after_split_exclusions(
+        predictions,
+        evidence,
+        excluded,
+        pins,
+        split_members,
+        active_split_ids,
+        as_of,
+    )
     effective_predictions = _combine_owner_merges(
         _partition_owner_splits(
-            predictions,
+            split_inputs,
             pins,
             excluded,
+            explicit_new_pins,
+            excluded_prior_targets,
             by_source,
             as_of,
             tuple(frozenset(ids) for ids in families.values()),
@@ -1981,6 +2160,20 @@ async def apply_decision(
     """Append a fenced owner choice through the evidence-bound decision writer."""
     try:
         return await _apply_decision(session, owner_id, command)
+    except DecisionConflict as exc:
+        raise Conflict(str(exc)) from exc
+    except DecisionNotFound as exc:
+        raise NotFound(str(exc)) from exc
+
+
+async def apply_split_source_resolution(
+    session: AsyncSession,
+    owner_id: str,
+    command: SplitSourceResolutionCommand,
+) -> StreamVersion:
+    """Record one exact owner pin or exclusion while a split awaits a drain."""
+    try:
+        return await _apply_split_source_resolution(session, owner_id, command)
     except DecisionConflict as exc:
         raise Conflict(str(exc)) from exc
     except DecisionNotFound as exc:

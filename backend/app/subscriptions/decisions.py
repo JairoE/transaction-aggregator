@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass, replace
 from datetime import date
 from enum import Enum
+from typing import Literal
 
 from app.reporting.domain import Frequency, Money
 
@@ -41,6 +42,51 @@ class SplitPart:
     name: str | None | _Unset = UNSET
     frequency: Frequency | None | _Unset = UNSET
     expected: Money | None | _Unset = UNSET
+
+
+@dataclass(frozen=True, slots=True)
+class SplitSourceResolutionCommand:
+    """Choose one exact current source within an already committed split."""
+
+    generation: int
+    decision_version: int
+    split_parent_id: str
+    split_parent_version: int
+    evidence_version_id: str
+    effective_date: date
+    disposition: Literal["pin", "exclude"]
+    target_stream_id: str | None = None
+    target_version: int | None = None
+
+    def __post_init__(self) -> None:
+        if (
+            any(
+                type(value) is not int or value < 0
+                for value in (
+                    self.generation,
+                    self.decision_version,
+                    self.split_parent_version,
+                )
+            )
+            or any(
+                type(value) is not str or not value or len(value) > 36
+                for value in (self.split_parent_id, self.evidence_version_id)
+            )
+            or type(self.effective_date) is not date
+            or self.disposition not in ("pin", "exclude")
+        ):
+            raise ValueError("invalid split source resolution")
+        if self.disposition == "pin":
+            if (
+                type(self.target_stream_id) is not str
+                or not self.target_stream_id
+                or len(self.target_stream_id) > 36
+                or type(self.target_version) is not int
+                or self.target_version < 0
+            ):
+                raise ValueError("pin needs an exact split child version")
+        elif self.target_stream_id is not None or self.target_version is not None:
+            raise ValueError("exclude cannot name a child")
 
 
 @dataclass(frozen=True, slots=True)

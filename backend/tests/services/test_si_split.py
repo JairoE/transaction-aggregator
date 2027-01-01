@@ -1,5 +1,6 @@
 """A guarded owner split survives a real grouped detector rerun."""
 
+from dataclasses import replace
 from datetime import date, timedelta
 
 import pytest
@@ -8,7 +9,11 @@ from sqlalchemy.exc import IntegrityError
 
 from app.models import BankConnection, CardAccount, Transaction
 from app.reporting.domain import Frequency, Money
-from app.subscriptions.decisions import DecisionCommand, SplitPart
+from app.subscriptions.decisions import (
+    DecisionCommand,
+    SplitPart,
+    SplitSourceResolutionCommand,
+)
 from app.subscriptions.models import (
     Assignment,
     Decision,
@@ -18,7 +23,12 @@ from app.subscriptions.models import (
     State,
     Stream,
 )
-from app.subscriptions.reconcile import Conflict, apply_decision, reconcile
+from app.subscriptions.reconcile import (
+    Conflict,
+    apply_decision,
+    apply_split_source_resolution,
+    reconcile,
+)
 from tests.services.test_si_reconcile import (
     add_charge,
     clear_external_database_url as clear_external_database_url,
@@ -1077,6 +1087,612 @@ async def test_future_source_outside_both_split_phases_stays_unassigned(
             )
             is None
         )
+
+
+async def _dirty_split_with_new_source(
+    sample,
+    database,
+    *,
+    source="ambiguous-new",
+    day=date(2026, 2, 19),
+    amount=1200,
+    **charge_fields,
+):
+    created = await _seed_weekly(sample)
+    async with database.session() as session:
+        await apply_decision(session, "a", _command(created))
+        await session.commit()
+    async with database.session() as session:
+        await reconcile(session, "a", 2, AS_OF, await detected(session, 2, AS_OF))
+        await session.commit()
+    async with database.session() as session:
+        await add_charge(session, source, day, amount=amount, start=3, **charge_fields)
+        state = await session.scalar(select(State).where(State.owner_id == "a"))
+        state.generation = 3
+        await session.commit()
+    return created.id
+
+
+async def _resolution_command(
+    session, parent_id, source_id, disposition, *, target_id=None, **overrides
+):
+    state = await session.scalar(select(State).where(State.owner_id == "a"))
+    parent = await session.get(Stream, ("a", parent_id))
+    target = await session.get(Stream, ("a", target_id)) if target_id else None
+    fields = dict(
+        generation=state.generation,
+        decision_version=state.decision_version,
+        split_parent_id=parent_id,
+        split_parent_version=parent.version,
+        evidence_version_id="version-" + source_id,
+        effective_date=date(2026, 2, 20),
+        disposition=disposition,
+        target_stream_id=target_id,
+        target_version=target.version if target else None,
+    )
+    fields.update(overrides)
+    return SplitSourceResolutionCommand(**fields)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("disposition", ["pin", "exclude"])
+async def test_explicit_split_source_resolution_drains_dirty_generation(
+    sample, database, disposition
+):
+    parent_id = await _dirty_split_with_new_source(sample, database)
+    cutoff = date(2026, 2, 20)
+    async with database.session() as session:
+        state = await session.scalar(select(State).where(State.owner_id == "a"))
+        parent = await session.get(Stream, ("a", parent_id))
+        child_id = await session.scalar(
+            select(Lineage.child_id).where(
+                Lineage.owner_id == "a", Lineage.parent_id == parent_id
+            )
+        )
+        child = await session.get(Stream, ("a", child_id))
+        assert (
+            state.generation,
+            state.processed_generation,
+            state.decision_version,
+        ) == (3, 2, 2)
+        with pytest.raises(Conflict):
+            await reconcile(session, "a", 3, cutoff, await detected(session, 3, cutoff))
+        command = SplitSourceResolutionCommand(
+            generation=3,
+            decision_version=2,
+            split_parent_id=parent_id,
+            split_parent_version=parent.version,
+            evidence_version_id="version-ambiguous-new",
+            effective_date=cutoff,
+            disposition=disposition,
+            target_stream_id=child_id if disposition == "pin" else None,
+            target_version=child.version if disposition == "pin" else None,
+        )
+        result = await apply_split_source_resolution(session, "a", command)
+        assert result.decision_version == 3
+        assert (
+            state.generation,
+            state.processed_generation,
+            state.decision_version,
+        ) == (3, 2, 3)
+        await session.commit()
+    async with database.session() as session:
+        await reconcile(session, "a", 3, cutoff, await detected(session, 3, cutoff))
+        await session.commit()
+    async with database.session() as session:
+        state = await session.scalar(select(State).where(State.owner_id == "a"))
+        member = await session.scalar(
+            select(Membership).where(
+                Membership.owner_id == "a",
+                Membership.source_id == "ambiguous-new",
+                Membership.valid_to.is_(None),
+            )
+        )
+        parent = await session.get(Stream, ("a", parent_id))
+        child = await session.get(Stream, ("a", child_id))
+        assert (
+            state.generation,
+            state.processed_generation,
+            state.decision_version,
+        ) == (3, 3, 3)
+        assert (member.stream_id if member else None) == (
+            child_id if disposition == "pin" else None
+        )
+        assert parent.expected_cents == 1200
+        assert (
+            child.expected_cents is None
+            if disposition == "pin"
+            else child.expected_cents == 1200
+        )
+        assert await _count(session, Decision) == 3
+        assert await _count(session, Assignment) == 7
+        await reconcile(session, "a", 3, cutoff, await detected(session, 3, cutoff))
+        assert await _count(session, Decision) == 3
+        assert await _count(session, Assignment) == 7
+
+
+@pytest.mark.asyncio
+async def test_explicit_split_pin_out_of_band_price_cannot_set_forward_money(
+    sample, database
+):
+    parent_id = await _dirty_split_with_new_source(
+        sample, database, source="price-new", day=date(2026, 2, 16), amount=12000
+    )
+    async with database.session() as session:
+        child_id = await session.scalar(
+            select(Lineage.child_id).where(
+                Lineage.owner_id == "a", Lineage.parent_id == parent_id
+            )
+        )
+        command = await _resolution_command(
+            session, parent_id, "price-new", "pin", target_id=child_id
+        )
+        with pytest.raises(Conflict):
+            await reconcile(
+                session,
+                "a",
+                3,
+                date(2026, 2, 20),
+                await detected(session, 3, date(2026, 2, 20)),
+            )
+        await apply_split_source_resolution(session, "a", command)
+        await session.commit()
+    async with database.session() as session:
+        await reconcile(
+            session,
+            "a",
+            3,
+            date(2026, 2, 20),
+            await detected(session, 3, date(2026, 2, 20)),
+        )
+        await session.commit()
+    async with database.session() as session:
+        child = await session.get(Stream, ("a", child_id))
+        parent = await session.get(Stream, ("a", parent_id))
+        assert child.expected_cents is None and child.next_date is None
+        assert parent.expected_cents == 1200
+        member = await session.scalar(
+            select(Membership).where(
+                Membership.owner_id == "a",
+                Membership.source_id == "price-new",
+                Membership.valid_to.is_(None),
+            )
+        )
+        assert member.stream_id == child_id
+
+
+@pytest.mark.asyncio
+async def test_split_resolution_exclusion_selects_one_duplicate_charge(
+    sample, database
+):
+    parent_id = await _dirty_split_with_new_source(
+        sample, database, source="duplicate-new-a", day=date(2026, 2, 16)
+    )
+    async with database.session() as session:
+        await add_charge(session, "duplicate-new-b", date(2026, 2, 16), start=3)
+        await session.commit()
+    async with database.session() as session:
+        await apply_split_source_resolution(
+            session,
+            "a",
+            await _resolution_command(session, parent_id, "duplicate-new-a", "exclude"),
+        )
+        await session.commit()
+    async with database.session() as session:
+        await apply_split_source_resolution(
+            session,
+            "a",
+            await _resolution_command(
+                session, parent_id, "duplicate-new-b", "pin", target_id=parent_id
+            ),
+        )
+        await session.commit()
+    async with database.session() as session:
+        await reconcile(
+            session,
+            "a",
+            3,
+            date(2026, 2, 20),
+            await detected(session, 3, date(2026, 2, 20)),
+        )
+        await session.commit()
+    async with database.session() as session:
+        members = (
+            await session.scalars(
+                select(Membership).where(
+                    Membership.owner_id == "a", Membership.valid_to.is_(None)
+                )
+            )
+        ).all()
+        assert len(members) == 7
+        assert {row.source_id for row in members if row.stream_id == parent_id} == {
+            "weekly-0",
+            "weekly-2",
+            "weekly-4",
+            "duplicate-new-b",
+        }
+        assert "duplicate-new-a" not in {row.source_id for row in members}
+        retained = await session.get(Stream, ("a", parent_id))
+        assert retained.expected_cents == 1200, retained.reasons
+        assert await _count(session, Assignment) == 8
+
+
+@pytest.mark.asyncio
+async def test_split_resolution_can_replace_one_existing_pinned_slot(sample, database):
+    parent_id = await _dirty_split_with_new_source(
+        sample, database, source="canonical-replacement", day=date(2026, 1, 19)
+    )
+    async with database.session() as session:
+        await apply_split_source_resolution(
+            session,
+            "a",
+            await _resolution_command(session, parent_id, "weekly-2", "exclude"),
+        )
+        await session.commit()
+    async with database.session() as session:
+        await apply_split_source_resolution(
+            session,
+            "a",
+            await _resolution_command(
+                session, parent_id, "canonical-replacement", "pin", target_id=parent_id
+            ),
+        )
+        await session.commit()
+    async with database.session() as session:
+        await reconcile(
+            session,
+            "a",
+            3,
+            date(2026, 2, 20),
+            await detected(session, 3, date(2026, 2, 20)),
+        )
+        await session.commit()
+    async with database.session() as session:
+        state = await session.scalar(select(State).where(State.owner_id == "a"))
+        parent = await session.get(Stream, ("a", parent_id))
+        assert (
+            state.generation,
+            state.processed_generation,
+            state.decision_version,
+        ) == (3, 3, 4)
+        assert parent.expected_cents == 1200 and not parent.duplicate_keys
+        current = (
+            await session.scalars(
+                select(Membership).where(
+                    Membership.owner_id == "a", Membership.valid_to.is_(None)
+                )
+            )
+        ).all()
+        assert {row.source_id for row in current if row.stream_id == parent_id} == {
+            "weekly-0",
+            "weekly-2",
+            "weekly-4",
+            "canonical-replacement",
+        }
+        assert await _count(session, Assignment) == 8
+
+
+@pytest.mark.asyncio
+async def test_split_resolution_stale_repeated_foreign_and_shape_fences(
+    sample, database
+):
+    parent_id = await _dirty_split_with_new_source(sample, database)
+    async with database.session() as session:
+        child_id = await session.scalar(
+            select(Lineage.child_id).where(
+                Lineage.owner_id == "a", Lineage.parent_id == parent_id
+            )
+        )
+        command = await _resolution_command(
+            session, parent_id, "ambiguous-new", "pin", target_id=child_id
+        )
+        with pytest.raises(Conflict):
+            await apply_decision(
+                session,
+                "a",
+                DecisionCommand(
+                    parent_id, command.split_parent_version, 2, 3, "dismiss", AS_OF
+                ),
+            )
+        for modified in (
+            replace(command, generation=2),
+            replace(command, decision_version=1),
+            replace(command, split_parent_version=command.split_parent_version + 1),
+            replace(command, target_version=command.target_version + 1),
+            replace(command, target_stream_id="foreign"),
+            replace(command, evidence_version_id="version-weekly-0-closed"),
+            replace(command, effective_date=AS_OF),
+        ):
+            with pytest.raises((Conflict, ValueError)):
+                await apply_split_source_resolution(session, "a", modified)
+        with pytest.raises(Conflict):
+            await apply_split_source_resolution(session, "b", command)
+        assert await _count(session, Decision) == 2
+        assert await _count(session, Assignment) == 6
+        await apply_split_source_resolution(session, "a", command)
+        await session.commit()
+    async with database.session() as session:
+        repeated = await _resolution_command(
+            session, parent_id, "ambiguous-new", "pin", target_id=child_id
+        )
+        with pytest.raises(Conflict, match="already recorded"):
+            await apply_split_source_resolution(session, "a", repeated)
+        with pytest.raises(Conflict):
+            await apply_split_source_resolution(session, "a", command)
+        assert await _count(session, Decision) == 3
+        assert await _count(session, Assignment) == 7
+    with pytest.raises(ValueError):
+        SplitSourceResolutionCommand(
+            3, 2, parent_id, 1, "version-ambiguous-new", AS_OF, "exclude", child_id, 1
+        )
+    with pytest.raises(ValueError):
+        SplitSourceResolutionCommand(
+            3, 2, parent_id, 1, "version-ambiguous-new", AS_OF, "pin"
+        )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "change",
+    [
+        "corrected",
+        "disconnected",
+        "future",
+        "credit",
+        "unrelated",
+        "unreviewed_currency",
+    ],
+)
+async def test_split_resolution_rejects_unavailable_or_unsafe_source(
+    sample, database, change
+):
+    parent_id = await _dirty_split_with_new_source(
+        sample,
+        database,
+        day=date(2026, 3, 1) if change == "future" else date(2026, 2, 19),
+        amount=-500 if change == "credit" else 1200,
+        **(
+            {"merchant": "Other", "merchant_id": "entity-other"}
+            if change == "unrelated"
+            else {"currency_source": "legacy_unknown"}
+            if change == "unreviewed_currency"
+            else {}
+        ),
+    )
+    async with database.session() as session:
+        child_id = await session.scalar(
+            select(Lineage.child_id).where(
+                Lineage.owner_id == "a", Lineage.parent_id == parent_id
+            )
+        )
+        if change == "corrected":
+            old = await session.get(EvidenceVersion, ("a", "version-ambiguous-new"))
+            old.valid_to = 4
+            session.add(
+                EvidenceVersion(
+                    owner_id="a",
+                    id="corrected-ambiguous-new",
+                    source_id=old.source_id,
+                    valid_from=4,
+                    connection_id=old.connection_id,
+                    card_id=old.card_id,
+                    institution_id=old.institution_id,
+                    posted_date=old.posted_date,
+                    amount_cents=old.amount_cents,
+                    currency=old.currency,
+                    currency_source=old.currency_source,
+                    merchant_id=old.merchant_id,
+                    merchant=old.merchant,
+                    descriptor=old.descriptor,
+                    category=old.category,
+                    observed_at=old.observed_at,
+                )
+            )
+            state = await session.scalar(select(State).where(State.owner_id == "a"))
+            state.generation = 4
+        elif change == "disconnected":
+            bank = await session.get(BankConnection, "bank-a")
+            bank.lifecycle_status = "disconnected"
+        await session.commit()
+    async with database.session() as session:
+        command = await _resolution_command(
+            session, parent_id, "ambiguous-new", "pin", target_id=child_id
+        )
+        with pytest.raises(Conflict):
+            await apply_split_source_resolution(session, "a", command)
+        assert await _count(session, Decision) == 2
+        assert await _count(session, Assignment) == 6
+
+
+@pytest.mark.asyncio
+async def test_retired_card_with_active_bank_can_resolve_split_source(sample, database):
+    parent_id = await _dirty_split_with_new_source(sample, database)
+    async with database.session() as session:
+        card = await session.get(CardAccount, "card-a")
+        card.is_active = False
+        await session.commit()
+    async with database.session() as session:
+        result = await apply_split_source_resolution(
+            session,
+            "a",
+            await _resolution_command(session, parent_id, "ambiguous-new", "exclude"),
+        )
+        assert result.decision_version == 3
+        await session.commit()
+
+
+@pytest.mark.asyncio
+async def test_cached_split_resolution_writer_rechecks_owner_state(sample, database):
+    parent_id = await _dirty_split_with_new_source(sample, database)
+    async with database.session() as stale:
+        command = await _resolution_command(
+            stale, parent_id, "ambiguous-new", "exclude"
+        )
+        async with database.session() as current:
+            await apply_split_source_resolution(current, "a", command)
+            await current.commit()
+        with pytest.raises(Conflict, match="owner split resolution version"):
+            await apply_split_source_resolution(stale, "a", command)
+        await stale.commit()
+    async with database.session() as session:
+        assert await _count(session, Decision) == 3
+        assert await _count(session, Assignment) == 7
+
+
+@pytest.mark.asyncio
+async def test_corrected_explicit_pin_cannot_carry_forecast_to_new_merchant(
+    sample, database
+):
+    parent_id = await _dirty_split_with_new_source(sample, database)
+    async with database.session() as session:
+        child_id = await session.scalar(
+            select(Lineage.child_id).where(
+                Lineage.owner_id == "a", Lineage.parent_id == parent_id
+            )
+        )
+        await apply_split_source_resolution(
+            session,
+            "a",
+            await _resolution_command(
+                session, parent_id, "ambiguous-new", "pin", target_id=child_id
+            ),
+        )
+        await session.commit()
+    cutoff = date(2026, 2, 20)
+    async with database.session() as session:
+        await reconcile(session, "a", 3, cutoff, await detected(session, 3, cutoff))
+        await session.commit()
+    async with database.session() as session:
+        old = await session.get(EvidenceVersion, ("a", "version-ambiguous-new"))
+        old.valid_to = 4
+        session.add(
+            EvidenceVersion(
+                owner_id="a",
+                id="corrected-ambiguous-new",
+                source_id=old.source_id,
+                valid_from=4,
+                connection_id=old.connection_id,
+                card_id=old.card_id,
+                institution_id=old.institution_id,
+                posted_date=old.posted_date,
+                amount_cents=old.amount_cents,
+                currency=old.currency,
+                currency_source=old.currency_source,
+                merchant_id="entity-other",
+                merchant="Other",
+                descriptor="Other",
+                category=old.category,
+                observed_at=old.observed_at,
+            )
+        )
+        state = await session.scalar(select(State).where(State.owner_id == "a"))
+        state.generation = 4
+        await session.commit()
+    async with database.session() as session:
+        try:
+            await reconcile(session, "a", 4, cutoff, await detected(session, 4, cutoff))
+        except Conflict:
+            await session.rollback()
+        else:
+            await session.commit()
+    async with database.session() as session:
+        state = await session.scalar(select(State).where(State.owner_id == "a"))
+        child = await session.get(Stream, ("a", child_id))
+        if state.processed_generation == 4:
+            assert child.expected_cents is None and child.next_date is None
+            membership = await session.scalar(
+                select(Membership).where(
+                    Membership.owner_id == "a",
+                    Membership.source_id == "ambiguous-new",
+                    Membership.valid_to.is_(None),
+                )
+            )
+            assert membership is None or membership.stream_id == child_id
+            assert any(
+                reason["code"] == "identity_conflict" for reason in child.reasons
+            )
+        else:
+            assert state.processed_generation == 3
+
+
+@pytest.mark.asyncio
+async def test_split_source_choice_does_not_assign_ambiguous_nearby_credit(
+    sample, database
+):
+    parent_id = await _dirty_split_with_new_source(sample, database)
+    async with database.session() as session:
+        await add_charge(
+            session, "nearby-credit", date(2026, 2, 20), amount=-500, start=3
+        )
+        await session.commit()
+    async with database.session() as session:
+        child_id = await session.scalar(
+            select(Lineage.child_id).where(
+                Lineage.owner_id == "a", Lineage.parent_id == parent_id
+            )
+        )
+        await apply_split_source_resolution(
+            session,
+            "a",
+            await _resolution_command(
+                session, parent_id, "ambiguous-new", "pin", target_id=child_id
+            ),
+        )
+        await session.commit()
+    cutoff = date(2026, 2, 21)
+    async with database.session() as session:
+        await reconcile(session, "a", 3, cutoff, await detected(session, 3, cutoff))
+        await session.commit()
+    async with database.session() as session:
+        credit_member = await session.scalar(
+            select(Membership).where(
+                Membership.owner_id == "a",
+                Membership.source_id == "nearby-credit",
+                Membership.valid_to.is_(None),
+            )
+        )
+        parent = await session.get(Stream, ("a", parent_id))
+        child = await session.get(Stream, ("a", child_id))
+        assert credit_member is None
+        assert parent.expected_cents == 1200
+        assert child.expected_cents is None
+
+
+@pytest.mark.asyncio
+async def test_split_resolution_late_assignment_failure_rolls_back_all_writes(
+    sample, database
+):
+    parent_id = await _dirty_split_with_new_source(sample, database)
+    async with database.session() as session:
+        command = await _resolution_command(
+            session, parent_id, "ambiguous-new", "exclude"
+        )
+        parent = await session.get(Stream, ("a", parent_id))
+        previous = (parent.version, parent.expected_cents, parent.next_date)
+        await session.execute(
+            text(
+                "CREATE TRIGGER fail_si_source_resolution BEFORE INSERT ON si_assignments "
+                "WHEN NEW.decision_version = 3 BEGIN SELECT RAISE(ABORT, 'synthetic'); END"
+            )
+        )
+        await session.commit()
+    async with database.session() as session:
+        with pytest.raises(IntegrityError):
+            await apply_split_source_resolution(session, "a", command)
+        await session.commit()
+    async with database.session() as session:
+        state = await session.scalar(select(State).where(State.owner_id == "a"))
+        parent = await session.get(Stream, ("a", parent_id))
+        assert (
+            state.generation,
+            state.processed_generation,
+            state.decision_version,
+        ) == (3, 2, 2)
+        assert (parent.version, parent.expected_cents, parent.next_date) == previous
+        assert await _count(session, Decision) == 2
+        assert await _count(session, Assignment) == 6
+        assert await _count(session, Membership) == 9
+        assert await _count(session, Lineage) == 1
 
 
 @pytest.mark.asyncio
