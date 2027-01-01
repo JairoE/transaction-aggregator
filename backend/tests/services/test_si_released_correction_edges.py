@@ -795,3 +795,141 @@ async def test_late_released_correction_failure_rolls_back_after_caught_error(
         )
         assert (review.version, survivor.version) == old_versions
         assert review.expected_cents == 1200
+
+
+async def _renewed_duplicate_return_after_absence(
+    database, absent_generations: int, changed: str | None
+) -> tuple[str, int, tuple[int, int, int]]:
+    review_id = await _released_review(database, confirmed=True)
+    await _change_released(
+        database, "Streamly", 1200, evidence_overrides={"category": "entertainment"}
+    )
+    async with database.session() as session:
+        await apply_released_correction(
+            session, "owner", await _command(session, review_id, "keep_duplicate")
+        )
+        await session.commit()
+    await _drain(database, 4, 4)
+    async with database.session() as session:
+        for source in ("b-1", "b-2", "b-3"):
+            approved = await session.get(EvidenceVersion, ("owner", f"again-{source}"))
+            assert approved is not None
+            approved.valid_to = 5
+        state = await session.get(State, ("owner", "state"))
+        assert state is not None
+        state.generation = 5
+        await session.commit()
+    await _drain(database, 5, 4)
+    for generation in range(6, 5 + absent_generations):
+        async with database.session() as session:
+            state = await session.get(State, ("owner", "state"))
+            assert state is not None
+            state.generation = generation
+            await session.commit()
+        await _drain(database, generation, 4)
+    return_generation = 5 + absent_generations
+    async with database.session() as session:
+        before = await _counts(session)
+        if changed == "amount":
+            cached = await session.get(Transaction, "tx-b-1")
+            assert cached is not None
+            cached.amount_cents = 1300
+            await session.flush()
+        for source in ("b-1", "b-2", "b-3"):
+            approved = await session.get(EvidenceVersion, ("owner", f"again-{source}"))
+            assert approved is not None
+            session.add(
+                EvidenceVersion(
+                    owner_id="owner",
+                    id=f"returned-{source}",
+                    source_id=source,
+                    valid_from=return_generation,
+                    connection_id=approved.connection_id,
+                    card_id=approved.card_id,
+                    institution_id=approved.institution_id,
+                    posted_date=approved.posted_date,
+                    amount_cents=(
+                        1300
+                        if changed == "amount" and source == "b-1"
+                        else approved.amount_cents
+                    ),
+                    currency=approved.currency,
+                    currency_source=approved.currency_source,
+                    merchant_id=approved.merchant_id,
+                    merchant=approved.merchant,
+                    descriptor=approved.descriptor,
+                    category=(
+                        "shopping"
+                        if changed == "category" and source == "b-1"
+                        else approved.category
+                    ),
+                    predecessor_id=approved.predecessor_id,
+                    observed_at=OBSERVED + timedelta(days=return_generation),
+                )
+            )
+        state = await session.get(State, ("owner", "state"))
+        assert state is not None
+        state.generation = return_generation
+        await session.commit()
+    return review_id, return_generation, before
+
+
+@pytest.mark.parametrize("absent_generations", [1, 2])
+@pytest.mark.asyncio
+async def test_renewed_duplicate_same_facts_return_after_processed_absence(
+    database, absent_generations
+) -> None:
+    review_id, generation, before = await _renewed_duplicate_return_after_absence(
+        database, absent_generations, None
+    )
+    await _drain(database, generation, 4)
+    async with database.session() as session:
+        state = await session.get(State, ("owner", "state"))
+        survivor = await session.get(Stream, ("owner", "left"))
+        review = await session.get(Stream, ("owner", review_id))
+        assert state is not None and survivor is not None and review is not None
+        assert (
+            state.generation,
+            state.processed_generation,
+            state.decision_version,
+        ) == (generation, generation, 4)
+        assert survivor.expected_cents == 1200
+        assert review.expected_cents is None and review.next_date is None
+        assert await _counts(session) == before
+        members = (
+            await session.scalars(
+                select(Membership).where(
+                    Membership.owner_id == "owner",
+                    Membership.source_id.in_(("b-1", "b-2", "b-3")),
+                    Membership.valid_to.is_(None),
+                )
+            )
+        ).all()
+        assert members == []
+    await _drain(database, generation, 4)
+    async with database.session() as session:
+        assert await _counts(session) == before
+
+
+@pytest.mark.parametrize("changed", ["category", "amount"])
+@pytest.mark.asyncio
+async def test_renewed_duplicate_changed_return_after_processed_absence_stays_dirty(
+    database, changed
+) -> None:
+    review_id, generation, before = await _renewed_duplicate_return_after_absence(
+        database, 1, changed
+    )
+    with pytest.raises(Conflict, match="excluded source evidence changed"):
+        await _drain(database, generation, 4)
+    async with database.session() as session:
+        state = await session.get(State, ("owner", "state"))
+        survivor = await session.get(Stream, ("owner", "left"))
+        review = await session.get(Stream, ("owner", review_id))
+        assert state is not None and survivor is not None and review is not None
+        assert (
+            state.generation,
+            state.processed_generation,
+            state.decision_version,
+        ) == (generation, generation - 1, 4)
+        assert survivor.expected_cents == 1200 and review.expected_cents is None
+        assert await _counts(session) == before

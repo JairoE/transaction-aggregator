@@ -1231,6 +1231,7 @@ def _combine_owner_merges(
 async def _guard_corrected_merge_exclusions(
     session: AsyncSession,
     owner_id: str,
+    state: State,
     merge_excluded: dict[str, int],
     renewed_excluded: set[str],
     raw_sources: set[str],
@@ -1290,23 +1291,35 @@ async def _guard_corrected_merge_exclusions(
             raise Conflict("excluded source merge proof unavailable")
         rows = by_source.get(source_id, ())
         if source_id in renewed_excluded:
-            # The correction writer closed the released review Membership and
-            # opened a survivor Membership at the exact choice generation.
-            # That version, including its descriptor, is the new audit bound.
+            # The owner choice opened a survivor Membership. A later processed
+            # absence may close it, so use the last processed continuation of
+            # that choice, never an older row from another Stream or an
+            # unprocessed generation. Its complete bank facts are the bound.
             renewed_members = (
                 await session.scalars(
-                    select(Membership).where(
+                    select(Membership)
+                    .where(
                         Membership.owner_id == owner_id,
                         Membership.source_id == source_id,
-                        Membership.stream_id == edge.child_id,
                         Membership.valid_from > generation,
-                        Membership.valid_to.is_(None),
                     )
+                    .order_by(Membership.valid_from.desc(), Membership.id.desc())
                 )
             ).all()
-            if len(renewed_members) != 1:
+            member = renewed_members[0] if renewed_members else None
+            if (
+                member is None
+                or member.stream_id != edge.child_id
+                or not (
+                    member.valid_from <= state.processed_generation
+                    or member.valid_from == state.generation
+                    and member.valid_to is None
+                )
+                or member.valid_to is not None
+                and member.valid_to > state.processed_generation
+            ):
                 raise Conflict("excluded source renewal proof unavailable")
-            generation = renewed_members[0].valid_from
+            generation = member.valid_from
         renewed = source_id in renewed_excluded
         baseline = [
             row
@@ -1911,6 +1924,7 @@ async def reconcile(
     await _guard_corrected_merge_exclusions(
         session,
         owner_id,
+        state,
         merge_excluded,
         renewed_excluded,
         set(assigned_sources),
