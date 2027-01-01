@@ -18,7 +18,7 @@ from app.reporting.domain import Evidence, Reason
 from .eligibility import Excluded, currency_bucket, eligible, non_spend_kind
 from .merchant import Merchant, identify
 
-GROUPING_VERSION = "9"
+GROUPING_VERSION = "10"
 
 
 @dataclass(frozen=True, slots=True)

@@ -202,6 +202,44 @@ def test_uncertain_currency_and_future_observations_never_create_projection():
     assert cutoff.frequency is None
 
 
+def test_null_legacy_versions_keep_cadence_identity_without_money():
+    rows = [
+        replace(
+            posting(str(month), date(2026, month, 5)),
+            currency=None,
+            currency_source=CurrencySource.LEGACY_UNKNOWN,
+        )
+        for month in (1, 2, 3)
+    ]
+    (candidate,) = predict(rows, date(2026, 3, 10))
+    assert candidate.evidence_ids == ("1", "2", "3")
+    assert candidate.frequency is Frequency.MONTHLY
+    assert candidate.anchor == date(2026, 1, 5)
+    assert candidate.confidence is Confidence.POSSIBLE
+    assert candidate.expected is None and candidate.next_date is None
+    assert {"legacy_unknown", "uncertain_currency"} <= codes(candidate)
+
+    # A generic missing code is never promoted into this review bucket.
+    missing = [replace(row, currency_source=CurrencySource.MISSING) for row in rows]
+    assert predict(missing, date(2026, 3, 10)) == ()
+
+
+def test_duplicate_null_legacy_slots_stay_out_of_money():
+    rows = [
+        replace(
+            posting(f"{card}{month}", date(2026, month, 5), card=card),
+            currency=None,
+            currency_source=CurrencySource.LEGACY_UNKNOWN,
+        )
+        for card in ("A", "B")
+        for month in (1, 2, 3)
+    ]
+    predictions = predict(rows, date(2026, 3, 10))
+    assert len(predictions) == 2
+    assert all("possible_duplicate" in codes(item) for item in predictions)
+    assert all(item.expected is None and item.next_date is None for item in predictions)
+
+
 def test_manual_grouping_cannot_promote_a_credit_to_a_purchase():
     credit = posting("credit", date(2026, 1, 5), -1200)
     source = Grouping((Candidate("hint", (credit,), ()),), (), (), (), date(2026, 2, 1))
@@ -293,7 +331,7 @@ def test_equal_quality_anchor_tie_is_explained_without_demoting_confidence():
     assert result.confidence is Confidence.HIGH
     assert "anchor_tie" in codes(result)
     assert "timing_tie" not in codes(result)
-    assert result.algorithm_version == "2"
+    assert result.algorithm_version == "3"
     assert predict(list(reversed(rows)), date(2026, 4, 10)) == (result,)
 
 
