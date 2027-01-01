@@ -1,58 +1,60 @@
 {
   "algorithm_version": "1",
-  "classifier_source_head": "4cb6826eaab0d7536a797a6da34494fa1487ba2b",
+  "classifier_source_head": "a95470be5cf711f61fe32c0691e74f0ea63e20eb",
   "config": {
     "min_high_coverage_percent": 80,
     "min_high_observations": 3,
     "version": "1"
   },
   "dataset_version": "v1",
-  "evaluated_at_utc": "2026-12-31T23:58:09.905747+00:00",
+  "dirty": false,
+  "evaluated_at_utc": "2027-01-01T00:25:47.596007+00:00",
   "gates": {
     "observed_monthly_errors": {
-      "CAD": 0.10934337990920762,
-      "EUR": 0.10513583290042988,
-      "USD": 0.16519735846343148
+      "CAD": 0.21413427107094482,
+      "EUR": 0.18952716483685061,
+      "USD": 0.31349038136140805
     },
     "observed_monthly_median_days": 1.0,
     "passed": false,
     "results": {
-      "eligible_recall": true,
+      "eligible_recall": false,
       "high_confidence_precision": true,
       "monthly_portfolio_relative_error": false,
       "monthly_renewal_median_days": true
     }
   },
-  "note": "Regenerate from the accepted SI-02D head before SI-03A PR review. Development-only synthetic result; no held-out scoring or production accuracy claim.",
+  "git_sha": "f02ab1e1774515b80a748fec22681e231ebd1c7d",
+  "note": "Accepted SI-02D synthetic development baseline. Eligible recall and monthly portfolio error miss their stated targets. Held-out scoring and production accuracy are not claimed.",
   "primary": {
     "automatic": {
       "all_subscription_recall": {
         "denominator": 792,
-        "numerator": 705,
-        "rate": 0.8901515151515151,
+        "numerator": 578,
+        "rate": 0.7297979797979798,
         "wilson_95": [
-          0.8664616153713443,
-          0.910074958779711
+          0.697817036280698,
+          0.7595604928309266
         ]
       },
       "eligible_recall": {
         "denominator": 744,
-        "numerator": 705,
-        "rate": 0.9475806451612904,
+        "numerator": 578,
+        "rate": 0.7768817204301075,
         "wilson_95": [
-          0.9291435389449317,
-          0.9614195505235853
+          0.7455862970254532,
+          0.80533261117429
         ]
       },
       "extra_unmatched_inclusions": 5,
-      "f1": 0.969738651994498,
+      "f1": 0.8711379050489827,
       "false_negative_rate": {
         "denominator": 744,
-        "numerator": 39,
-        "rate": 0.05241935483870968,
+        "numerator": 166,
+        "rate": 0.22311827956989247,
         "wilson_95": [
-          0.03858044947641477,
-          0.07085646105506836
+          0.19466738882571,
+          0.25441370297454685
         ]
       },
       "negative_track_false_positive_rate": {
@@ -65,12 +67,12 @@
         ]
       },
       "precision": {
-        "denominator": 710,
-        "numerator": 705,
-        "rate": 0.9929577464788732,
+        "denominator": 583,
+        "numerator": 578,
+        "rate": 0.9914236706689536,
         "wilson_95": [
-          0.9836215693843947,
-          0.9969883284442337
+          0.9800823313138053,
+          0.9963313003193283
         ]
       }
     },
@@ -178,36 +180,36 @@
     "portfolio": {
       "annual": {
         "CAD": {
-          "absolute_error_cents": 2854802,
+          "absolute_error_cents": 5590768,
           "absolute_truth_cents": 26108781,
-          "relative_error": 0.10934260010070941
+          "relative_error": 0.21413362806942232
         },
         "EUR": {
-          "absolute_error_cents": 2894921,
+          "absolute_error_cents": 5218628,
           "absolute_truth_cents": 27534952,
-          "relative_error": 0.10513622831083926
+          "relative_error": 0.18952740502325915
         },
         "USD": {
-          "absolute_error_cents": 7884623,
+          "absolute_error_cents": 14962480,
           "absolute_truth_cents": 47728632,
-          "relative_error": 0.16519691995362448
+          "relative_error": 0.31349065273859095
         }
       },
       "monthly": {
         "CAD": {
-          "absolute_error_cents": 237902,
+          "absolute_error_cents": 465899,
           "absolute_truth_cents": 2175733,
-          "relative_error": 0.10934337990920762
+          "relative_error": 0.21413427107094482
         },
         "EUR": {
-          "absolute_error_cents": 241243,
+          "absolute_error_cents": 434886,
           "absolute_truth_cents": 2294584,
-          "relative_error": 0.10513583290042988
+          "relative_error": 0.18952716483685061
         },
         "USD": {
-          "absolute_error_cents": 657053,
+          "absolute_error_cents": 1246871,
           "absolute_truth_cents": 3977382,
-          "relative_error": 0.16519735846343148
+          "relative_error": 0.31349038136140805
         }
       }
     },
@@ -281,7 +283,7 @@
       "cases": 1584,
       "cutoffs": 1584,
       "eligible_truths": 744,
-      "included_predictions": 710,
+      "included_predictions": 583,
       "negative_truths": 792,
       "predictions": 1770,
       "primary_frequency": {
@@ -292,7 +294,7 @@
         "semiannual": 264,
         "weekly": 264
       },
-      "related_included_predictions": 33,
+      "related_included_predictions": 28,
       "related_noncanonical_inclusions": 0,
       "related_predictions": 72,
       "related_truth_tracks": 72,
@@ -301,7 +303,7 @@
     }
   },
   "primary_miss_case_counts": {
-    "eligible_misses": 39,
+    "eligible_misses": 166,
     "extra_unmatched_inclusions": 5,
     "false_positive_inclusions": 5,
     "forecast_missing": 57
@@ -309,7 +311,7 @@
   "scenario_count": 39,
   "seed": 1103,
   "split": "development",
-  "status": "provisional_si_02d_under_review",
+  "status": "accepted_si_02d_development_baseline_gates_failed",
   "temporal_cutoffs": 3318,
   "thresholds": {
     "eligible_recall": 0.9,
