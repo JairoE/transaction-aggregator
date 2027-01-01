@@ -12,6 +12,7 @@ from app.subscriptions.decisions import DecisionCommand, UNSET
 from app.subscriptions.detection import ALGORITHM_VERSION, DetectionConfig, detect
 from app.subscriptions.grouping import group
 from app.subscriptions.models import (
+    Assignment,
     CurrencyApproval,
     Decision,
     EvidenceVersion,
@@ -399,8 +400,20 @@ async def test_legacy_currency_review_rejects_invalid_batch_even_if_caller_commi
             await session.scalar(select(func.count()).select_from(CurrencyApproval))
             == 0
         )
-        assert (await session.get(State, ("a", "state"))).decision_version == 0
+        assert await session.scalar(select(func.count()).select_from(Assignment)) == 0
+        state = await session.get(State, ("a", "state"))
+        assert state is not None
+        assert (
+            state.generation,
+            state.processed_generation,
+            state.decision_version,
+        ) == (
+            1,
+            1,
+            0,
+        )
         assert (await session.get(Stream, ("a", "stream"))).version == 0
+        assert await session.scalar(select(func.count()).select_from(Membership)) == 3
 
 
 async def test_legacy_currency_review_requires_current_owner_and_stream_fences(
@@ -696,8 +709,20 @@ async def test_late_currency_approval_failure_rolls_back_if_caller_commits(
             await session.scalar(select(func.count()).select_from(CurrencyApproval))
             == 0
         )
-        assert (await session.get(State, ("a", "state"))).decision_version == 0
+        assert await session.scalar(select(func.count()).select_from(Assignment)) == 0
+        state = await session.get(State, ("a", "state"))
+        assert state is not None
+        assert (
+            state.generation,
+            state.processed_generation,
+            state.decision_version,
+        ) == (
+            1,
+            1,
+            0,
+        )
         assert (await session.get(Stream, ("a", "stream"))).version == 0
+        assert await session.scalar(select(func.count()).select_from(Membership)) == 3
 
 
 async def test_cached_stream_cannot_accept_stale_command_after_reconciliation(

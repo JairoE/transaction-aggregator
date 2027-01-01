@@ -37,7 +37,15 @@ from .grouping import Candidate, group
 from .lifecycle import LifecycleEvidence, lifecycle
 from .lineage import MerchantKey, Prior, match_streams
 from .merchant import identify
-from .models import Assignment, Decision, Membership, State, Stream
+from .models import (
+    Assignment,
+    CurrencyApproval,
+    Decision,
+    EvidenceVersion,
+    Membership,
+    State,
+    Stream,
+)
 from .store import EvidenceRow, load_evidence
 
 
@@ -762,6 +770,239 @@ async def _pins(
     )
 
 
+async def _one_currency_review_pins(
+    session: AsyncSession,
+    owner_id: str,
+    state: State,
+    streams: Sequence[Stream],
+    memberships: Sequence[Membership],
+    decisions: Sequence[Decision],
+    stream_id: str,
+    review_versions: set[int],
+    current: dict[str, EvidenceRow],
+    predictions: Sequence[Prediction],
+    manual_pins: dict[str, str],
+    excluded: set[str],
+    as_of: date,
+) -> dict[str, str]:
+    """Keep an exact review together without persisting owner pins.
+
+    Currency approval can split a detector group within one generation. A
+    later correction can also split its identity, then restore the same bank
+    facts under a new, unapproved version. In both cases, use the original
+    review stream only after the selected version, source set, bank facts and
+    competing owner choices have been proved against the preapproval view.
+    """
+    if (
+        state.algorithm_version != ALGORITHM_VERSION
+        or type(state.config_version) is not str
+        or not state.config_version
+    ):
+        return {}
+    config = DetectionConfig(version=state.config_version)
+    stream = next((row for row in streams if row.id == stream_id), None)
+    if stream is None or stream.status == "merged":
+        return {}
+    first_review_version = min(review_versions) - 1
+    reviews = (
+        await session.scalars(
+            select(CurrencyApproval).where(
+                CurrencyApproval.owner_id == owner_id,
+                CurrencyApproval.decision_version.in_(review_versions),
+            )
+        )
+    ).all()
+    approved_ids = {row.evidence_id for row in reviews}
+    first_approved_ids = {
+        row.evidence_id
+        for row in reviews
+        if row.decision_version == first_review_version + 1
+    }
+    versions = (
+        await session.scalars(
+            select(EvidenceVersion).where(
+                EvidenceVersion.owner_id == owner_id,
+                EvidenceVersion.id.in_(approved_ids),
+            )
+        )
+    ).all()
+    if not first_approved_ids or len(versions) != len(approved_ids):
+        return {}
+    approved_sources = {row.source_id for row in versions}
+    generations = sorted(
+        {row.valid_from for row in memberships if row.stream_id == stream_id}
+        | {row.valid_from for row in versions}
+    )
+    for baseline_generation in generations:
+        members = _members_at(memberships, stream_id, baseline_generation)
+        if (
+            len(members) < 2
+            or not approved_sources <= members
+            or any(source in manual_pins or source in excluded for source in members)
+            or any(
+                source not in members and target == stream_id
+                for source, target in manual_pins.items()
+            )
+            or not members <= current.keys()
+        ):
+            continue
+        parts = [p for p in predictions if members.intersection(p.evidence_ids)]
+        if not parts or {source for p in parts for source in p.evidence_ids} != members:
+            continue
+        canonical = detect(
+            group(tuple(_evidence(row) for row in current.values()), as_of),
+            as_of,
+            config,
+        )
+        if tuple(sorted(parts, key=lambda p: p.key)) != tuple(
+            sorted(
+                (p for p in canonical if members.intersection(p.evidence_ids)),
+                key=lambda p: p.key,
+            )
+        ):
+            continue
+        current_owners = {
+            row.stream_id
+            for row in memberships
+            if row.valid_to is None and row.source_id in members
+        }
+        if any(
+            owner != stream_id
+            and (
+                any(decision.stream_id == owner for decision in decisions)
+                or {
+                    row.source_id
+                    for row in memberships
+                    if row.valid_to is None and row.stream_id == owner
+                }
+                - members
+            )
+            for owner in current_owners
+        ):
+            continue
+        before = await load_evidence(
+            session,
+            owner_id,
+            baseline_generation,
+            decision_version=first_review_version,
+        )
+        baseline = {row.source_id: row for row in before if row.posted_date <= as_of}
+        if baseline.keys() != current.keys() or any(
+            baseline.get(version.source_id) is None
+            or baseline[version.source_id].version_id != version.id
+            for version in versions
+            if version.id in first_approved_ids
+        ):
+            continue
+        if any(
+            row.version_id != baseline[source].version_id
+            and (
+                source not in approved_sources
+                or row.currency_source != "legacy_unknown"
+                or row.currency not in (None, "USD")
+            )
+            or any(
+                getattr(row, field) != getattr(baseline[source], field)
+                for field in _RESTORED_FACTS
+                if field not in {"currency", "currency_source"}
+            )
+            or (
+                (row.currency, row.currency_source)
+                != (baseline[source].currency, baseline[source].currency_source)
+                and not (
+                    baseline[source].currency_source == "legacy_unknown"
+                    and baseline[source].currency in (None, "USD")
+                    and (row.currency, row.currency_source)
+                    == ("USD", "owner_confirmed")
+                )
+            )
+            for source, row in current.items()
+        ):
+            continue
+        original = detect(
+            group(
+                tuple(_evidence(row) for row in before if row.posted_date <= as_of),
+                as_of,
+            ),
+            as_of,
+            config,
+        )
+        claimed = [p for p in original if members.intersection(p.evidence_ids)]
+        if (
+            len(claimed) != 1
+            or set(claimed[0].evidence_ids) != members
+            or claimed[0].expected is not None
+            or claimed[0].duplicate_keys
+        ):
+            continue
+        # When one candidate already owns exactly this current stream, normal
+        # lineage matching needs no hint. A restored version may instead be
+        # split across unchosen detector streams, including a single candidate
+        # that claims two of them; the proved original identity takes priority.
+        if len(parts) == 1 and current_owners == {stream_id}:
+            return {}
+        return dict.fromkeys(members, stream_id)
+    return {}
+
+
+async def _currency_review_pins(
+    session: AsyncSession,
+    owner_id: str,
+    state: State,
+    streams: Sequence[Stream],
+    memberships: Sequence[Membership],
+    current: dict[str, EvidenceRow],
+    predictions: Sequence[Prediction],
+    manual_pins: dict[str, str],
+    excluded: set[str],
+    as_of: date,
+) -> dict[str, str]:
+    """Recover independent review streams across unrelated owner decisions."""
+    decisions = (
+        await session.scalars(
+            select(Decision)
+            .where(
+                Decision.owner_id == owner_id,
+                Decision.version <= state.decision_version,
+            )
+            .order_by(Decision.version.desc())
+        )
+    ).all()
+    latest_by_stream: dict[str, Decision] = {}
+    for decision in decisions:
+        latest_by_stream.setdefault(decision.stream_id, decision)
+    hints: dict[str, str] = {}
+    for stream_id, latest in latest_by_stream.items():
+        if latest.action != "confirm_currency":
+            continue
+        review_versions: set[int] = set()
+        for decision in decisions:
+            if decision.stream_id != stream_id:
+                continue
+            if decision.action != "confirm_currency":
+                break
+            review_versions.add(decision.version)
+        recovered = await _one_currency_review_pins(
+            session,
+            owner_id,
+            state,
+            streams,
+            memberships,
+            decisions,
+            stream_id,
+            review_versions,
+            current,
+            predictions,
+            manual_pins,
+            excluded,
+            as_of,
+        )
+        if hints.keys() & recovered.keys():
+            return {}
+        hints.update(recovered)
+    return hints
+
+
 def _combine_owner_merges(
     predictions: Sequence[Prediction],
     pins: dict[str, str],
@@ -995,6 +1236,20 @@ async def reconcile(
         if stream.status != "merged"
     ]
     pins, excluded = await _pins(session, owner_id)
+    pins.update(
+        await _currency_review_pins(
+            session,
+            owner_id,
+            state,
+            streams,
+            all_memberships,
+            by_source,
+            predictions,
+            pins,
+            excluded,
+            as_of,
+        )
+    )
     effective_predictions = _combine_owner_merges(
         tuple(
             prediction
