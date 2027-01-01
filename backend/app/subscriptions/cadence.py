@@ -52,6 +52,7 @@ class Fit:
     drift_days: int
     next_date: date
     timing_tie: bool = False
+    anchor_tie: bool = False
 
     @property
     def matched_ids(self) -> tuple[str, ...]:
@@ -226,9 +227,9 @@ def best_fit(rows: Sequence[Evidence], as_of: date) -> Fit | None:
         chosen.longest_gap,
         chosen.drift_days,
         chosen.next_date,
-        anchor_ties[chosen.frequency]
-        or any(
+        timing_tie=any(
             other.frequency != chosen.frequency and other.quality == chosen.quality
             for other in best_per_frequency
         ),
+        anchor_tie=anchor_ties[chosen.frequency],
     )

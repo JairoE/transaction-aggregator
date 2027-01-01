@@ -12,7 +12,7 @@ from .confidence import assess
 from .grouping import Candidate, Grouping
 
 
-ALGORITHM_VERSION = "1"
+ALGORITHM_VERSION = "2"
 
 
 @dataclass(frozen=True, slots=True)

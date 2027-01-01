@@ -281,15 +281,20 @@ def test_future_grouping_cannot_restate_past_classification():
         detect(group([*old, *future], date(2026, 5, 10)), cutoff, DetectionConfig())
 
 
-def test_equal_quality_anchor_tie_cannot_be_high_confidence():
+def test_equal_quality_anchor_tie_is_explained_without_demoting_confidence():
     rows = [
         posting(str(month), date(2026, month, 5 if month % 2 else 6))
         for month in (1, 2, 3, 4)
     ]
     (result,) = predict(rows, date(2026, 4, 10))
     assert result.frequency is Frequency.MONTHLY
-    assert result.confidence is Confidence.PROBABLE
-    assert "timing_tie" in codes(result)
+    assert result.anchor == date(2026, 1, 5)
+    assert result.next_date == date(2026, 5, 5)
+    assert result.confidence is Confidence.HIGH
+    assert "anchor_tie" in codes(result)
+    assert "timing_tie" not in codes(result)
+    assert result.algorithm_version == "2"
+    assert predict(list(reversed(rows)), date(2026, 4, 10)) == (result,)
 
 
 def test_single_isolated_price_step_can_remain_high():

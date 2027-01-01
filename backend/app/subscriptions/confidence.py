@@ -179,6 +179,8 @@ def assess(
             )
         if fit.drift_days:
             reasons.append(Reason("total_drift_days", (("count", fit.drift_days),)))
+        if fit.anchor_tie:
+            reasons.append(Reason("anchor_tie"))
         if fit.timing_tie:
             reasons.append(Reason("timing_tie"))
     matched_rows = tuple(row for _, row in fit.matched) if fit else rows
