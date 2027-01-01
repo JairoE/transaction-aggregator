@@ -24,7 +24,14 @@ from app.reporting.domain import (
 
 from .cadence import best_fit, slot_at
 from .confidence import assess
-from .decisions import DecisionSettings
+from .decision_store import (
+    Conflict as DecisionConflict,
+    NotFound as DecisionNotFound,
+    StreamVersion,
+    apply_decision as _apply_decision,
+    settings_from_row,
+)
+from .decisions import DecisionCommand, DecisionSettings
 from .detection import ALGORITHM_VERSION, DetectionConfig, Prediction, detect
 from .grouping import Candidate, group
 from .lifecycle import LifecycleEvidence, lifecycle
@@ -515,12 +522,6 @@ def resolve(
     return tuple(results)
 
 
-def _money(cents: int | None, currency: str | None) -> Money | None:
-    return (
-        Money(currency, cents) if cents is not None and currency is not None else None
-    )
-
-
 def _evidence(row: EvidenceRow) -> Evidence:
     return Evidence(
         row.id,
@@ -643,22 +644,7 @@ def _members_at(
 
 
 def _settings(row: Decision | None, stream_id: str) -> DecisionSettings:
-    if row is None:
-        return DecisionSettings(stream_id)
-    # The current schema has no cadence/currency/anchor confirmation proof.
-    # A historical confirm remains recognizable, but a bare flag cannot
-    # authorize an estimate after reloading it. Part 2c persists provenance.
-    return DecisionSettings(
-        stream_id=stream_id,
-        version=row.version,
-        effective_date=row.effective_date,
-        name=row.name,
-        frequency=Frequency(row.frequency) if row.frequency else None,
-        expected=_money(row.expected_cents, row.expected_currency),
-        confirmed=row.confirmed,
-        dismissed=row.dismissed,
-        canceled_on=row.canceled_on,
-    )
+    return settings_from_row(row, stream_id)
 
 
 def _reason_json(reasons: Sequence[Reason]) -> list[dict]:
@@ -829,15 +815,6 @@ def _combine_owner_merges(
             )
         )
     return tuple(sorted(standalone, key=lambda item: item.key))
-
-
-@dataclass(frozen=True, slots=True)
-class StreamVersion:
-    id: str
-    version: int
-    status: str
-    prediction_key: str | None
-    decision_version: int
 
 
 async def _locked_state(session: AsyncSession, owner_id: str) -> State:
@@ -1320,3 +1297,15 @@ async def reconcile(
         )
         for row in sorted(streams, key=lambda item: item.id)
     )
+
+
+async def apply_decision(
+    session: AsyncSession, owner_id: str, command: DecisionCommand
+) -> tuple[StreamVersion, ...]:
+    """Append a fenced owner choice through the evidence-bound decision writer."""
+    try:
+        return await _apply_decision(session, owner_id, command)
+    except DecisionConflict as exc:
+        raise Conflict(str(exc)) from exc
+    except DecisionNotFound as exc:
+        raise NotFound(str(exc)) from exc
