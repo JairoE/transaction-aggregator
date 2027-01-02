@@ -23,6 +23,8 @@ from .decisions import (
     UNSET,
     DecisionCommand,
     DecisionSettings,
+    ResolveMergeExclusionCommand,
+    ResolveReleasedCorrectionCommand,
     SplitPart,
     SplitSourceResolutionCommand,
     next_settings,
@@ -36,6 +38,7 @@ from .models import (
     Assignment,
     CurrencyApproval,
     Decision,
+    EvidenceVersion,
     Lineage,
     Membership,
     Source,
@@ -70,6 +73,17 @@ _MERGE_UNRESOLVED = (
     "confirmed_frequency",
     "confirmed_currency",
     "confirmed_anchor",
+)
+_MERGE_RELEASE_AMBIGUOUS = frozenset(
+    {
+        "ambiguous_merchant",
+        "ambiguous_card_change",
+        "concurrent_phases",
+        "concurrent_amounts",
+        "disputed_evidence",
+        "possible_duplicate",
+        "uncertain_currency",
+    }
 )
 _MERGE_DRIFT = {
     Frequency.WEEKLY: 2,
@@ -1495,6 +1509,840 @@ async def apply_split_source_resolution(
         target.status,
         target.prediction_key,
         state.decision_version,
+    )
+
+
+async def apply_merge_exclusion_release(
+    session: AsyncSession, owner_id: str, command: ResolveMergeExclusionCommand
+) -> StreamVersion:
+    """Append an exact-version release for one corrected former duplicate track.
+
+    The caller commits this choice, then runs the ordinary detector and
+    reconciler in a separate session. No money is established by this writer.
+    """
+    state = await _locked_state(session, owner_id)
+    if (
+        state.generation != command.generation
+        or state.decision_version != command.decision_version
+        or state.processed_generation >= state.generation
+        or state.processed_date is None
+        or command.effective_date < state.processed_date
+        or state.algorithm_version != ALGORITHM_VERSION
+        or not state.config_version
+    ):
+        raise Conflict("owner merge release view changed")
+    survivor = await session.get(
+        Stream, (owner_id, command.survivor_id), populate_existing=True
+    )
+    retired = await session.get(
+        Stream, (owner_id, command.retired_id), populate_existing=True
+    )
+    if survivor is None or retired is None:
+        raise NotFound("merge release stream unavailable")
+    if (
+        survivor.version != command.survivor_version
+        or survivor.status == "merged"
+        or retired.version != command.retired_version
+        or retired.status != "merged"
+        or retired.survivor_id != survivor.id
+    ):
+        raise Conflict("merge release stream version changed")
+    edges = (
+        await session.scalars(
+            select(Lineage)
+            .where(Lineage.owner_id == owner_id, Lineage.parent_id == retired.id)
+            .execution_options(populate_existing=True)
+        )
+    ).all()
+    if len(edges) != 1 or edges[0].child_id != survivor.id:
+        raise Conflict("merge release lineage unavailable")
+    edge = edges[0]
+    structural = await session.scalar(
+        select(Decision).where(
+            Decision.owner_id == owner_id,
+            Decision.version == edge.decision_version,
+            Decision.stream_id == survivor.id,
+            Decision.action == "merge",
+        )
+    )
+    if structural is None:
+        raise Conflict("merge release decision unavailable")
+    visible = await load_evidence(
+        session, owner_id, state.generation, decision_version=state.decision_version
+    )
+    current = {
+        row.source_id: row
+        for row in visible
+        if row.posted_date <= command.effective_date
+    }
+    selected_versions = (
+        await session.scalars(
+            select(EvidenceVersion)
+            .where(
+                EvidenceVersion.owner_id == owner_id,
+                EvidenceVersion.id.in_(command.evidence_version_ids),
+            )
+            .execution_options(populate_existing=True)
+        )
+    ).all()
+    selected_sources = {row.source_id for row in selected_versions}
+    if (
+        len(selected_versions) != len(command.evidence_version_ids)
+        or len(selected_sources) != len(selected_versions)
+        or any(
+            row.valid_to is not None
+            or row.valid_from > state.generation
+            or row.source_id not in current
+            or current[row.source_id].version_id != row.id
+            or row.posted_date > command.effective_date
+            for row in selected_versions
+        )
+    ):
+        raise Conflict("merge release needs exact current posted versions")
+    source_rows = (
+        await session.scalars(
+            select(Source)
+            .where(Source.owner_id == owner_id, Source.id.in_(selected_sources))
+            .execution_options(populate_existing=True)
+        )
+    ).all()
+    provenance = {row.id: row for row in source_rows}
+    banks = (
+        await session.scalars(
+            select(BankConnection)
+            .where(
+                BankConnection.owner_id == owner_id,
+                BankConnection.id.in_({row.connection_id for row in selected_versions}),
+            )
+            .execution_options(populate_existing=True)
+        )
+    ).all()
+    bank_by_id = {row.id: row for row in banks}
+    cards = (
+        await session.scalars(
+            select(CardAccount)
+            .where(CardAccount.id.in_({row.card_id for row in selected_versions}))
+            .execution_options(populate_existing=True)
+        )
+    ).all()
+    card_by_id = {row.id: row for row in cards}
+    if len(provenance) != len(selected_sources) or any(
+        provenance[row.source_id].connection_id != row.connection_id
+        or provenance[row.source_id].card_id != row.card_id
+        or row.connection_id not in bank_by_id
+        or bank_by_id[row.connection_id].lifecycle_status != "active"
+        or row.card_id not in card_by_id
+        or card_by_id[row.card_id].connection_id != row.connection_id
+        for row in selected_versions
+    ):
+        raise Conflict("merge release source provenance unavailable")
+    selected = tuple(current[source] for source in sorted(selected_sources))
+    purchases = eligible(
+        tuple(to_evidence(row) for row in visible), command.effective_date
+    )
+    if any(
+        row.amount_cents <= 0 or not is_supported_currency(row.currency)
+        for row in selected
+    ) or not selected_sources <= {row.id for row in purchases.purchases}:
+        raise Conflict("merge release requires supported posted spend")
+    assignments = (
+        await session.scalars(
+            select(Assignment)
+            .where(Assignment.owner_id == owner_id)
+            .order_by(Assignment.decision_version, Assignment.id)
+            .execution_options(populate_existing=True)
+        )
+    ).all()
+    latest = {row.source_id: row for row in assignments}
+    if any(
+        source not in latest
+        or latest[source].action != "exclude"
+        or latest[source].stream_id != survivor.id
+        or latest[source].decision_version != edge.decision_version
+        for source in selected_sources
+    ):
+        raise Conflict("merge release source choice changed")
+    canonical_sources = {
+        source
+        for source, row in latest.items()
+        if row.action == "pin"
+        and row.stream_id == survivor.id
+        and row.decision_version == edge.decision_version
+        and source in current
+    }
+    if len(canonical_sources) < 2:
+        raise Conflict("merge release canonical bank proof unavailable")
+    selected_merchants = [identify(to_evidence(row)) for row in selected]
+    canonical_merchants = [
+        identify(to_evidence(current[source])) for source in canonical_sources
+    ]
+    if (
+        any(
+            merchant is None for merchant in (*selected_merchants, *canonical_merchants)
+        )
+        or len({merchant.key for merchant in selected_merchants if merchant}) != 1
+        or len({merchant.key for merchant in canonical_merchants if merchant}) != 1
+        or any(
+            chosen.key == original.key
+            or (chosen.entity_id and chosen.entity_id == original.entity_id)
+            or (chosen.name and chosen.name == original.name)
+            for chosen in selected_merchants
+            for original in canonical_merchants
+            if chosen and original
+        )
+    ):
+        raise Conflict("merge release merchant identity is not distinct")
+    raw = detect(
+        group(tuple(to_evidence(row) for row in visible), command.effective_date),
+        command.effective_date,
+        DetectionConfig(version=state.config_version),
+    )
+    candidates = [
+        prediction
+        for prediction in raw
+        if selected_sources.intersection(prediction.evidence_ids)
+    ]
+    if (
+        len(candidates) != 1
+        or set(candidates[0].evidence_ids) != selected_sources
+        or candidates[0].duplicate_keys
+        or candidates[0].kind in (StreamKind.TRANSFER, StreamKind.CARD_PAYMENT)
+        or any(
+            reason.code in _MERGE_RELEASE_AMBIGUOUS for reason in candidates[0].reasons
+        )
+    ):
+        raise Conflict("merge release needs one complete distinct raw candidate")
+    # Credits with direct predecessor evidence or a matching merchant/card can
+    # make the candidate's eventual actuals disputed; do not release it here.
+    if any(
+        credit.amount_cents < 0
+        and (
+            credit.predecessor_id in selected_sources
+            or any(
+                credit.card_id == purchase.card_id
+                and credit.currency == purchase.currency
+                and identify(to_evidence(credit)) == identify(to_evidence(purchase))
+                and 0 <= (credit.posted_date - purchase.posted_date).days <= 120
+                for purchase in selected
+            )
+        )
+        for credit in visible
+    ):
+        raise Conflict("merge release credit allocation is disputed")
+    current_settings = await latest_settings(session, owner_id, survivor.id)
+    settings = replace(
+        current_settings,
+        version=state.decision_version + 1,
+        effective_date=command.effective_date,
+    )
+    async with session.begin_nested():
+        session.add(_record(owner_id, "merge", settings))
+        await session.flush()
+        for source in sorted(selected_sources):
+            session.add(
+                Assignment(
+                    owner_id=owner_id,
+                    source_id=source,
+                    stream_id=survivor.id,
+                    decision_version=settings.version,
+                    action="release",
+                )
+            )
+        state.decision_version = settings.version
+        survivor.version += 1
+        survivor.next_date = None
+        survivor.expected_cents = None
+        survivor.expected_currency = None
+        await session.flush()
+    return StreamVersion(
+        survivor.id,
+        survivor.version,
+        survivor.status,
+        survivor.prediction_key,
+        state.decision_version,
+    )
+
+
+_CORRECTION_FACTS = (
+    "source_id",
+    "connection_id",
+    "card_id",
+    "institution_id",
+    "posted_date",
+    "amount_cents",
+    "currency",
+    "currency_source",
+    "merchant_id",
+    "merchant",
+    "descriptor",
+    "category",
+    "predecessor_id",
+)
+_DUPLICATE_CHOICE_FACTS = tuple(
+    field for field in _CORRECTION_FACTS if field not in ("descriptor", "category")
+)
+
+
+async def apply_released_correction(
+    session: AsyncSession, owner_id: str, command: ResolveReleasedCorrectionCommand
+) -> tuple[StreamVersion, StreamVersion]:
+    """Rebind exact corrected versions without inheriting the old review consent.
+
+    The owner choice commits while State is dirty. Detection and reconciliation
+    run separately after commit; neither this command nor a stale confirmation
+    is allowed to establish forecast money.
+    """
+    state = await _locked_state(session, owner_id)
+    if (
+        state.generation != command.generation
+        or state.decision_version != command.decision_version
+        or state.processed_generation >= state.generation
+        or state.processed_date is None
+        or command.effective_date < state.processed_date
+        or state.algorithm_version != ALGORITHM_VERSION
+        or not state.config_version
+    ):
+        raise Conflict("released correction owner view changed")
+    survivor = await session.get(
+        Stream, (owner_id, command.survivor_id), populate_existing=True
+    )
+    review = await session.get(
+        Stream, (owner_id, command.review_id), populate_existing=True
+    )
+    if survivor is None or review is None:
+        raise NotFound("released correction stream unavailable")
+    if (
+        survivor.version != command.survivor_version
+        or review.version != command.review_version
+        or survivor.status == "merged"
+        or review.status == "merged"
+    ):
+        raise Conflict("released correction stream version changed")
+    visible = await load_evidence(
+        session, owner_id, state.generation, decision_version=state.decision_version
+    )
+    current = {
+        row.source_id: row
+        for row in visible
+        if row.posted_date <= command.effective_date
+    }
+    versions = (
+        await session.scalars(
+            select(EvidenceVersion)
+            .where(
+                EvidenceVersion.owner_id == owner_id,
+                EvidenceVersion.id.in_(command.evidence_version_ids),
+            )
+            .execution_options(populate_existing=True)
+        )
+    ).all()
+    sources = {row.source_id for row in versions}
+    if (
+        len(versions) != len(command.evidence_version_ids)
+        or len(sources) != len(versions)
+        or any(
+            row.valid_to is not None
+            or row.valid_from > state.generation
+            or row.source_id not in current
+            or current[row.source_id].version_id != row.id
+            for row in versions
+        )
+    ):
+        raise Conflict("released correction needs exact current posted versions")
+    provenance = {
+        row.id: row
+        for row in (
+            await session.scalars(
+                select(Source)
+                .where(Source.owner_id == owner_id, Source.id.in_(sources))
+                .execution_options(populate_existing=True)
+            )
+        ).all()
+    }
+    banks = {
+        row.id: row
+        for row in (
+            await session.scalars(
+                select(BankConnection)
+                .where(
+                    BankConnection.owner_id == owner_id,
+                    BankConnection.id.in_({row.connection_id for row in versions}),
+                )
+                .execution_options(populate_existing=True)
+            )
+        ).all()
+    }
+    cards = {
+        row.id: row
+        for row in (
+            await session.scalars(
+                select(CardAccount)
+                .where(CardAccount.id.in_({row.card_id for row in versions}))
+                .execution_options(populate_existing=True)
+            )
+        ).all()
+    }
+    if len(provenance) != len(sources) or any(
+        provenance[row.source_id].connection_id != row.connection_id
+        or provenance[row.source_id].card_id != row.card_id
+        or row.connection_id not in banks
+        or banks[row.connection_id].lifecycle_status != "active"
+        or row.card_id not in cards
+        or cards[row.card_id].connection_id != row.connection_id
+        for row in versions
+    ):
+        raise Conflict("released correction source provenance unavailable")
+    selected = tuple(current[source] for source in sorted(sources))
+    purchases = eligible(
+        tuple(to_evidence(row) for row in visible), command.effective_date
+    )
+    if any(
+        row.amount_cents <= 0 or not is_supported_currency(row.currency)
+        for row in selected
+    ) or not sources <= {row.id for row in purchases.purchases}:
+        raise Conflict("released correction requires supported posted spend")
+    assignments = (
+        await session.scalars(
+            select(Assignment)
+            .where(Assignment.owner_id == owner_id)
+            .order_by(Assignment.decision_version, Assignment.id)
+            .execution_options(populate_existing=True)
+        )
+    ).all()
+    latest = {row.source_id: row for row in assignments}
+    if any(
+        source not in latest
+        or latest[source].action not in ("release", "exclude")
+        or latest[source].stream_id != survivor.id
+        for source in sources
+    ):
+        raise Conflict("released correction source choice changed")
+    edges = (
+        await session.scalars(
+            select(Lineage)
+            .where(Lineage.owner_id == owner_id, Lineage.child_id == survivor.id)
+            .execution_options(populate_existing=True)
+        )
+    ).all()
+    structural_versions = {
+        edge.decision_version
+        for edge in edges
+        if all(
+            any(
+                row.source_id == source
+                and row.stream_id == survivor.id
+                and row.action == "exclude"
+                and row.decision_version == edge.decision_version
+                for row in assignments
+            )
+            for source in sources
+        )
+    }
+    if len(structural_versions) != 1:
+        raise Conflict("released correction structural merge unavailable")
+    structural_version = next(iter(structural_versions))
+    edge = next(row for row in edges if row.decision_version == structural_version)
+    retired = await session.get(
+        Stream, (owner_id, edge.parent_id), populate_existing=True
+    )
+    structural = await session.scalar(
+        select(Decision).where(
+            Decision.owner_id == owner_id,
+            Decision.version == structural_version,
+            Decision.stream_id == survivor.id,
+            Decision.action == "merge",
+        )
+    )
+    if (
+        retired is None
+        or retired.status != "merged"
+        or retired.survivor_id != survivor.id
+        or structural is None
+    ):
+        raise Conflict("released correction merge history unavailable")
+    if command.disposition == "keep_duplicate" and any(
+        latest[source].action == "exclude"
+        and not any(
+            row.source_id == source
+            and row.action == "release"
+            and row.stream_id == survivor.id
+            and structural_version
+            < row.decision_version
+            < latest[source].decision_version
+            for row in assignments
+        )
+        for source in sources
+    ):
+        raise Conflict("released correction source was not released")
+    memberships = (
+        await session.scalars(
+            select(Membership)
+            .where(Membership.owner_id == owner_id, Membership.source_id.in_(sources))
+            .order_by(Membership.valid_from, Membership.id)
+            .execution_options(populate_existing=True)
+        )
+    ).all()
+    open_members = {row.source_id: row for row in memberships if row.valid_to is None}
+    reviewed = {
+        source: [
+            row
+            for row in memberships
+            if row.source_id == source
+            and row.stream_id == review.id
+            and row.valid_from <= state.processed_generation
+        ]
+        for source in sources
+    }
+    # Reconciliation writes only processed generations. A later Membership is
+    # an owner choice that a sync overtook before its drain.
+    last_membership = {
+        source: max(
+            (
+                row
+                for row in memberships
+                if row.source_id == source and row.valid_from < state.generation
+            ),
+            key=lambda row: row.valid_from,
+            default=None,
+        )
+        for source in sources
+    }
+    if any(
+        not reviewed[source]
+        or last_membership[source] is None
+        or last_membership[source].stream_id
+        != (review.id if latest[source].action == "release" else survivor.id)
+        or source in open_members
+        and open_members[source].stream_id
+        != (review.id if latest[source].action == "release" else survivor.id)
+        or any(
+            row.source_id == source and row.valid_from >= state.generation
+            for row in memberships
+        )
+        for source in sources
+    ):
+        raise Conflict("released correction reviewed membership unavailable")
+    canonical_sources = {
+        source
+        for source, row in latest.items()
+        if row.action == "pin"
+        and row.stream_id == survivor.id
+        and row.decision_version == structural_version
+        and source in current
+    }
+    if len(canonical_sources) < 2:
+        raise Conflict("released correction canonical proof unavailable")
+    canonical = tuple(current[source] for source in sorted(canonical_sources))
+    processed = {
+        row.source_id: row
+        for row in await load_evidence(
+            session,
+            owner_id,
+            state.processed_generation,
+            decision_version=state.decision_version,
+        )
+    }
+    if any(
+        source not in processed
+        or any(
+            getattr(current[source], field) != getattr(processed[source], field)
+            for field in _CORRECTION_FACTS
+        )
+        for source in canonical_sources
+    ):
+        raise Conflict("released correction canonical evidence changed")
+    chosen_merchants = [identify(to_evidence(row)) for row in selected]
+    canonical_merchants = [identify(to_evidence(row)) for row in canonical]
+    if (
+        any(merchant is None for merchant in (*chosen_merchants, *canonical_merchants))
+        or len({merchant.key for merchant in canonical_merchants if merchant}) != 1
+    ):
+        raise Conflict("released correction merchant proof unavailable")
+    raw = detect(
+        group(tuple(to_evidence(row) for row in visible), command.effective_date),
+        command.effective_date,
+        DetectionConfig(version=state.config_version),
+    )
+    candidates = [
+        prediction
+        for prediction in raw
+        if sources.intersection(prediction.evidence_ids)
+    ]
+    if len(candidates) != 1 or not sources <= set(candidates[0].evidence_ids):
+        raise Conflict("released correction needs one complete raw candidate")
+    candidate = candidates[0]
+    if command.disposition == "rereview":
+        if (
+            set(candidate.evidence_ids) != sources
+            or candidate.duplicate_keys
+            or candidate.kind
+            not in (StreamKind.SUBSCRIPTION, StreamKind.BILL, StreamKind.INSTALLMENT)
+            or candidate.frequency is None
+            or candidate.anchor is None
+            or candidate.expected is None
+            or not is_supported_currency(candidate.expected.currency)
+            or any(
+                reason.code in _MERGE_RELEASE_AMBIGUOUS for reason in candidate.reasons
+            )
+            or len({merchant.key for merchant in chosen_merchants if merchant}) != 1
+            or any(
+                chosen.key == original.key
+                or (chosen.entity_id and chosen.entity_id == original.entity_id)
+                or (chosen.name and chosen.name == original.name)
+                for chosen in chosen_merchants
+                for original in canonical_merchants
+                if chosen and original
+            )
+        ):
+            raise Conflict("released correction needs distinct supported recurrence")
+    else:
+        # A singleton restored duplicate can rejoin a detector track with
+        # still-excluded siblings. None of those unchosen raw Sources may be
+        # new, released, or excluded by another structural merge.
+        other_sources = set(candidate.evidence_ids) - sources
+        if any(
+            other not in latest
+            or latest[other].action != "exclude"
+            or latest[other].stream_id != survivor.id
+            or not any(
+                row.source_id == other
+                and row.stream_id == survivor.id
+                and row.action == "exclude"
+                and row.decision_version == structural_version
+                for row in assignments
+            )
+            for other in other_sources
+        ):
+            raise Conflict("released correction raw group has unrelated sources")
+        # A renewed duplicate exclusion keeps the original structural merge's
+        # bank facts. Changed descriptor or eligible category can be explicitly
+        # excluded when merchant, provenance, amount and slot prove a duplicate.
+        # Unchosen excluded siblings remain bound to their original facts, or
+        # to the complete facts of a later processed owner exclusion.
+        retired_closes = [
+            row.valid_to
+            for row in memberships
+            if row.stream_id == retired.id and row.valid_to is not None
+        ]
+        if not retired_closes:
+            raise Conflict("released correction original evidence unavailable")
+        merge_generation = max(retired_closes)
+        original = {
+            row.source_id: row
+            for row in await load_evidence(
+                session,
+                owner_id,
+                merge_generation,
+                decision_version=structural_version,
+            )
+        }
+        approved_others: dict[str, EvidenceRow] = {}
+        renewed_others = {
+            source
+            for source in other_sources
+            if latest[source].decision_version != structural_version
+        }
+        if renewed_others:
+            decisions = {
+                row.version: row
+                for row in (
+                    await session.scalars(
+                        select(Decision).where(
+                            Decision.owner_id == owner_id,
+                            Decision.version.in_(
+                                {
+                                    latest[source].decision_version
+                                    for source in renewed_others
+                                }
+                            ),
+                        )
+                    )
+                ).all()
+            }
+            open_siblings = {
+                row.source_id: row
+                for row in (
+                    await session.scalars(
+                        select(Membership).where(
+                            Membership.owner_id == owner_id,
+                            Membership.source_id.in_(renewed_others),
+                            Membership.valid_to.is_(None),
+                        )
+                    )
+                ).all()
+            }
+            for source in renewed_others:
+                choice = decisions.get(latest[source].decision_version)
+                member = open_siblings.get(source)
+                if (
+                    choice is None
+                    or choice.action != "edit"
+                    or member is None
+                    or member.stream_id != survivor.id
+                    or not merge_generation < member.valid_from < state.generation
+                    or not any(
+                        row.source_id == source
+                        and row.stream_id == survivor.id
+                        and row.action == "release"
+                        and structural_version
+                        < row.decision_version
+                        < latest[source].decision_version
+                        for row in assignments
+                    )
+                ):
+                    raise Conflict(
+                        "released correction sibling owner proof unavailable"
+                    )
+                at_choice = {
+                    row.source_id: row
+                    for row in await load_evidence(
+                        session,
+                        owner_id,
+                        member.valid_from,
+                        decision_version=latest[source].decision_version,
+                    )
+                }
+                if source not in at_choice:
+                    raise Conflict("released correction sibling evidence unavailable")
+                approved_others[source] = at_choice[source]
+        if any(
+            source not in original
+            or any(
+                getattr(current[source], field)
+                != getattr(approved_others.get(source, original[source]), field)
+                for field in (
+                    _CORRECTION_FACTS
+                    if source in other_sources
+                    else _DUPLICATE_CHOICE_FACTS
+                )
+            )
+            or source in approved_others
+            and any(
+                getattr(approved_others[source], field)
+                != getattr(original[source], field)
+                for field in _DUPLICATE_CHOICE_FACTS
+            )
+            for source in sources | other_sources
+        ):
+            raise Conflict("released correction is not the original duplicate")
+        canonical_fit = best_fit(
+            tuple(to_evidence(row) for row in canonical), command.effective_date
+        )
+        if canonical_fit is None:
+            raise Conflict("released correction canonical cadence unavailable")
+        slots = {
+            _slot_index(
+                canonical_fit.anchor, canonical_fit.frequency, row.posted_date
+            ): row
+            for row in canonical
+        }
+        if (
+            None in slots
+            or len(slots) != len(canonical)
+            or any(
+                chosen.key != canonical_merchants[0].key
+                for chosen in chosen_merchants
+                if chosen is not None
+            )
+            or any(
+                (
+                    slot := _slot_index(
+                        canonical_fit.anchor, canonical_fit.frequency, row.posted_date
+                    )
+                )
+                not in slots
+                or row.amount_cents != slots[slot].amount_cents
+                or row.currency != slots[slot].currency
+                for row in selected
+            )
+        ):
+            raise Conflict("released correction canonical duplicate slots unavailable")
+    if any(
+        credit.amount_cents < 0
+        and (
+            credit.predecessor_id in sources
+            or any(
+                credit.card_id == purchase.card_id
+                and credit.currency == purchase.currency
+                and identify(to_evidence(credit)) == identify(to_evidence(purchase))
+                and 0 <= (credit.posted_date - purchase.posted_date).days <= 120
+                for purchase in selected
+            )
+        )
+        for credit in visible
+    ):
+        raise Conflict("released correction credit allocation is disputed")
+    current_settings = await latest_settings(session, owner_id, review.id)
+    reset = replace(
+        current_settings,
+        version=state.decision_version + 1,
+        effective_date=command.effective_date,
+        name=None,
+        frequency=None,
+        expected=None,
+        confirmed=False,
+        dismissed=False,
+        canceled_on=None,
+        cadence_confirmation_pending=False,
+        confirmed_frequency=None,
+        confirmed_currency=None,
+        confirmed_anchor=None,
+    )
+    target = review.id if command.disposition == "rereview" else survivor.id
+    async with session.begin_nested():
+        session.add(_record(owner_id, "edit", reset))
+        await session.flush()
+        for source in sorted(sources):
+            session.add(
+                Assignment(
+                    owner_id=owner_id,
+                    source_id=source,
+                    stream_id=survivor.id,
+                    decision_version=reset.version,
+                    action="release"
+                    if command.disposition == "rereview"
+                    else "exclude",
+                )
+            )
+            previous = open_members.get(source)
+            if previous is not None:
+                previous.valid_to = state.generation
+        await session.flush()
+        for source in sorted(sources):
+            session.add(
+                Membership(
+                    owner_id=owner_id,
+                    source_id=source,
+                    stream_id=target,
+                    valid_from=state.generation,
+                )
+            )
+        state.decision_version = reset.version
+        review.version += 1
+        review.status = "unsupported"
+        review.next_date = None
+        review.expected_cents = None
+        review.expected_currency = None
+        survivor.version += 1
+        survivor.next_date = None
+        survivor.expected_cents = None
+        survivor.expected_currency = None
+        await session.flush()
+    return (
+        StreamVersion(
+            survivor.id,
+            survivor.version,
+            survivor.status,
+            survivor.prediction_key,
+            state.decision_version,
+        ),
+        StreamVersion(
+            review.id,
+            review.version,
+            review.status,
+            review.prediction_key,
+            state.decision_version,
+        ),
     )
 
 

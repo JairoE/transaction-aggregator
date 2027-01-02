@@ -134,6 +134,96 @@ class DecisionCommand:
 
 
 @dataclass(frozen=True, slots=True)
+class ResolveMergeExclusionCommand:
+    """Release exact corrected bank versions from one former duplicate choice."""
+
+    generation: int
+    decision_version: int
+    survivor_id: str
+    survivor_version: int
+    retired_id: str
+    retired_version: int
+    evidence_version_ids: tuple[str, ...]
+    effective_date: date
+    disposition: str = "release_for_review"
+
+    def __post_init__(self) -> None:
+        if any(
+            type(value) is not int or value < 0
+            for value in (
+                self.generation,
+                self.decision_version,
+                self.survivor_version,
+                self.retired_version,
+            )
+        ):
+            raise ValueError("invalid merge release fence")
+        if (
+            any(
+                type(value) is not str or not value
+                for value in (self.survivor_id, self.retired_id)
+            )
+            or self.survivor_id == self.retired_id
+            or type(self.evidence_version_ids) is not tuple
+            or not 1 <= len(self.evidence_version_ids) <= 64
+            or any(
+                type(value) is not str or not value
+                for value in self.evidence_version_ids
+            )
+            or len(set(self.evidence_version_ids)) != len(self.evidence_version_ids)
+            or self.disposition != "release_for_review"
+        ):
+            raise ValueError("invalid merge release shape")
+        if type(self.effective_date) is not date:
+            raise TypeError("effective_date must be a civil date")
+
+
+@dataclass(frozen=True, slots=True)
+class ResolveReleasedCorrectionCommand:
+    """Choose exact corrected versions after a released review becomes stale."""
+
+    generation: int
+    decision_version: int
+    survivor_id: str
+    survivor_version: int
+    review_id: str
+    review_version: int
+    evidence_version_ids: tuple[str, ...]
+    effective_date: date
+    disposition: str
+
+    def __post_init__(self) -> None:
+        if any(
+            type(value) is not int or value < 0
+            for value in (
+                self.generation,
+                self.decision_version,
+                self.survivor_version,
+                self.review_version,
+            )
+        ):
+            raise ValueError("invalid released correction fence")
+        if (
+            any(
+                type(value) is not str or not value
+                for value in (self.survivor_id, self.review_id)
+            )
+            or self.survivor_id == self.review_id
+            or type(self.evidence_version_ids) is not tuple
+            or not 1 <= len(self.evidence_version_ids) <= 64
+            or any(
+                type(value) is not str or not value
+                for value in self.evidence_version_ids
+            )
+            or len(set(self.evidence_version_ids)) != len(self.evidence_version_ids)
+            or self.disposition not in ("rereview", "keep_duplicate")
+        ):
+            raise ValueError("invalid released correction shape")
+        if type(self.effective_date) is not date:
+            raise TypeError("effective_date must be a civil date")
+
+
+@dataclass(frozen=True, slots=True)
 class DecisionSettings:
     stream_id: str
     version: int = 0
