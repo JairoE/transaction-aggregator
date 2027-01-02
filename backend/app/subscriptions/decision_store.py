@@ -1993,13 +1993,14 @@ async def apply_released_correction(
         ]
         for source in sources
     }
-    last_processed_membership = {
+    # Reconciliation writes only processed generations. A later Membership is
+    # an owner choice that a sync overtook before its drain.
+    last_membership = {
         source: max(
             (
                 row
                 for row in memberships
-                if row.source_id == source
-                and row.valid_from <= state.processed_generation
+                if row.source_id == source and row.valid_from < state.generation
             ),
             key=lambda row: row.valid_from,
             default=None,
@@ -2008,8 +2009,8 @@ async def apply_released_correction(
     }
     if any(
         not reviewed[source]
-        or last_processed_membership[source] is None
-        or last_processed_membership[source].stream_id
+        or last_membership[source] is None
+        or last_membership[source].stream_id
         != (review.id if latest[source].action == "release" else survivor.id)
         or source in open_members
         and open_members[source].stream_id
@@ -2178,9 +2179,7 @@ async def apply_released_correction(
                     or choice.action != "edit"
                     or member is None
                     or member.stream_id != survivor.id
-                    or not merge_generation
-                    < member.valid_from
-                    <= state.processed_generation
+                    or not merge_generation < member.valid_from < state.generation
                     or not any(
                         row.source_id == source
                         and row.stream_id == survivor.id

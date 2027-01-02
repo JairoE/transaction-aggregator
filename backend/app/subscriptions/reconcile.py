@@ -7,7 +7,7 @@ from datetime import date
 from typing import Sequence
 from zoneinfo import ZoneInfo
 
-from sqlalchemy import and_, select, update
+from sqlalchemy import and_, func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models import BankConnection, new_id
@@ -116,6 +116,7 @@ _REASON_CODES = frozenset(_REASON_FACTS) | frozenset(
         "identity_conflict",
         "manual_exclusion",
         "owner_merge",
+        "release_review",
     }
 )
 
@@ -146,6 +147,7 @@ _EXCLUSION_REASONS = frozenset(
         "ambiguous_card_change",
         "identity_conflict",
         "manual_exclusion",
+        "release_review",
         "uncertain_currency",
     }
 )
@@ -1080,6 +1082,10 @@ async def _one_currency_review_pins(
             != (claimed[0].frequency.value if claimed[0].frequency else None)
             or stream.anchor != claimed[0].anchor
             or _prior_identity_conflict(stream.reasons)[0]
+            or any(
+                isinstance(reason, dict) and reason.get("code") == "release_review"
+                for reason in stream.reasons or ()
+            )
         ):
             # A persisted v2 review is compatible with this v3 identity only
             # when every member was reviewable by v2 and its saved detector
@@ -1292,9 +1298,10 @@ async def _guard_corrected_merge_exclusions(
         rows = by_source.get(source_id, ())
         if source_id in renewed_excluded:
             # The owner choice opened a survivor Membership. A later processed
-            # absence may close it, so use the last processed continuation of
-            # that choice, never an older row from another Stream or an
-            # unprocessed generation. Its complete bank facts are the bound.
+            # absence may close it, so use the last continuation of that
+            # choice, never an older row from another Stream. An open row past
+            # the processed generation is the choice itself: a sync arrived
+            # before its drain. Its complete bank facts are the bound.
             renewed_members = (
                 await session.scalars(
                     select(Membership)
@@ -1310,11 +1317,6 @@ async def _guard_corrected_merge_exclusions(
             if (
                 member is None
                 or member.stream_id != edge.child_id
-                or not (
-                    member.valid_from <= state.processed_generation
-                    or member.valid_from == state.generation
-                    and member.valid_to is None
-                )
                 or member.valid_to is not None
                 and member.valid_to > state.processed_generation
             ):
@@ -1734,21 +1736,27 @@ async def reconcile(
         raise Conflict("evidence generation changed")
     if state.processed_date is not None and as_of < state.processed_date:
         raise Conflict("processed date advanced")
-    latest_choice = await session.scalar(
-        select(Decision).where(
-            Decision.owner_id == owner_id,
-            Decision.version == state.decision_version,
+    latest_assignment = (
+        select(
+            Assignment.source_id,
+            func.max(Assignment.decision_version).label("version"),
         )
+        .where(Assignment.owner_id == owner_id)
+        .group_by(Assignment.source_id)
+        .subquery()
     )
+    # Every source's current correction must be effective. An unrelated later
+    # choice cannot hide a pending reset and revive the consent it cleared.
     if (
-        latest_choice is not None
-        and latest_choice.action == "edit"
-        and latest_choice.effective_date > as_of
-        and await session.scalar(
-            select(Assignment.id).where(
-                Assignment.owner_id == owner_id,
-                Assignment.decision_version == latest_choice.version,
+        await session.scalar(
+            select(Decision.id)
+            .join(latest_assignment, latest_assignment.c.version == Decision.version)
+            .where(
+                Decision.owner_id == owner_id,
+                Decision.action == "edit",
+                Decision.effective_date > as_of,
             )
+            .limit(1)
         )
         is not None
     ):
@@ -2052,11 +2060,12 @@ async def reconcile(
         ]
         chosen = [identify(_evidence(by_source[source])) for source in sources]
         original = [identify(_evidence(row)) for row in canonical]
+        # Kept charges can disappear or lose their bank after a release. Only
+        # visible ones can be counted twice, so compare against those alone.
         if (
-            len(canonical) < 2
-            or any(merchant is None for merchant in (*chosen, *original))
+            any(merchant is None for merchant in (*chosen, *original))
             or len({merchant.key for merchant in chosen if merchant}) != 1
-            or len({merchant.key for merchant in original if merchant}) != 1
+            or len({merchant.key for merchant in original if merchant}) > 1
             or any(
                 current.key == prior.key
                 or (current.entity_id and current.entity_id == prior.entity_id)
@@ -2143,6 +2152,11 @@ async def reconcile(
             and is_supported_currency(choice.confirmed_currency)
             and type(choice.confirmed_anchor) is date
         )
+        # An exact choice over every source replaces the prior identity. The
+        # review marker below already withholds money until confirmation.
+        awaiting_review = (
+            released_review and not release_confirmed and sources <= released.keys()
+        )
         restored = False
         if (
             stream is not None
@@ -2189,12 +2203,11 @@ async def reconcile(
             bool(
                 (match.conflicts or match.prediction_key in mixed_merchants)
                 or (
-                    had_conflict
-                    and not released_review
-                    and not all(source_id in pins for source_id in sources)
+                    had_conflict and not all(source_id in pins for source_id in sources)
                 )
             )
             and not restored
+            and not awaiting_review
         )
         if identity_conflict or excluded.intersection(prediction.evidence_ids):
             code = "identity_conflict" if identity_conflict else "manual_exclusion"
@@ -2246,7 +2259,7 @@ async def reconcile(
                 confidence=Confidence.POSSIBLE,
                 expected=None,
                 next_date=None,
-                reasons=prediction.reasons + (Reason("identity_conflict"),),
+                reasons=prediction.reasons + (Reason("release_review"),),
             )
         if stream is None:
             stream = Stream(owner_id=owner_id, id=new_id())
